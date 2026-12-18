@@ -904,22 +904,29 @@ async function screenJson(question, maxTokens) {
 }
 async function pickProfile(name) {
   name = name || settings().appProfile || 'Wilson';
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const v = await screenJson('Is this TV screen a profile picker ("Who\'s watching?", choose a profile) in a streaming app ' +
-      'or on the Apple TV? Reply as JSON: {"picker": true or false, "profiles": [the profile names in on-screen order, ' +
-      'left to right, leaving out buttons like Add Profile, Edit or Kids]}.');
-    if (!v || !v.picker || !Array.isArray(v.profiles) || !v.profiles.length) {
-      return attempt ? { picked: name } : { picker: false };
+  let seenPicker = false;
+  for (let step = 0; step < 6; step++) {
+    const v = await screenJson('Look at this TV screen (an Apple TV app). Is it a profile picker ("Who\'s watching?", ' +
+      '"Choose a profile")? Profiles may be in a row or in a vertical list. The highlighted (focused) item is the ' +
+      'enlarged, outlined or brighter one; it may be a profile tile, or a button like an edit pencil, Edit, Manage, Add ' +
+      'Profile or Kids. The target is the profile named ' + JSON.stringify(name) + ' (if several share the name, the first). ' +
+      'Reply as JSON: {"picker": true or false, "profiles": [names in on-screen order], "focused": "what is highlighted", ' +
+      '"focused_is_target": true only if the highlighted item is the target profile tile itself (not a pencil or button ' +
+      'next to it), "keys": [the up/down/left/right presses that would move the highlight onto the target profile tile, ' +
+      'empty if it is already there]}.', 300);
+    if (!v || !v.picker) return seenPicker ? { picked: name } : { picker: false };
+    seenPicker = true;
+    if (v.focused_is_target) {
+      log('profile picker: selecting', name, '(focused: ' + v.focused + ')');
+      await atvPress('select');
+      await wait(2500);
+      continue;                                   // look again: the picker should be gone
     }
-    const idx = v.profiles.findIndex((p) => norm(p) === norm(name));
-    const i = idx >= 0 ? idx : v.profiles.findIndex((p) => norm(p).startsWith(norm(name)));
-    if (i < 0) return { picker: true, profiles: v.profiles, error: 'no profile called ' + name };
-    log('profile picker:', v.profiles.join(', '), '-> ' + v.profiles[i]);
-    for (let k = 0; k < v.profiles.length + 1; k++) { await atvPress('left'); await wait(120); }
-    for (let k = 0; k < i; k++) { await atvPress('right'); await wait(160); }
-    await wait(250);
-    await atvPress('select');
-    await wait(2500);
+    const keys = (Array.isArray(v.keys) ? v.keys : []).map((k) => String(k).toLowerCase()).filter((k) => ['up', 'down', 'left', 'right'].includes(k)).slice(0, 6);
+    log('profile picker:', (v.profiles || []).join(', '), '| focused:', v.focused, '| keys:', keys.join(' ') || 'none');
+    if (!keys.length) return { picker: true, profiles: v.profiles, error: 'couldn\u2019t find the way to ' + name };
+    for (const k of keys) { await atvPress(k); await wait(250); }
+    await wait(500);
   }
   return { picker: true, error: 'the profile picker is still on screen' };
 }
@@ -946,7 +953,8 @@ async function navigate(goal, maxSteps) {
         'exactly one thing is focused in a menu. Say what is focused before choosing keys.\n' +
         'If an ad, a loading or buffering screen, a "starting soon" countdown or a video intro is playing, wait (do not press). ' +
         'If a "Skip" or "Skip Ad" button is focused or showing, you may select it. If a profile picker ("Who\'s watching?") ' +
-        'shows, pick the profile named ' + JSON.stringify(settings().appProfile || 'Wilson') + '.\n' +
+        'shows, pick the profile named ' + JSON.stringify(settings().appProfile || 'Wilson') + ' (the profile tile itself: ' +
+        'never select an edit pencil, Edit, Manage, Add Profile or Kids; profile lists can be vertical).\n' +
         'If an on-screen keyboard or search field is open and you need to enter text, use "type" (the text replaces what is in the field).\n' +
         'Previous steps (oldest first): ' + (history.length ? JSON.stringify(history.slice(-8)) : 'none') + '. Do not repeat keys that did not change anything.\n' +
         'Reply as JSON: {"screen": "what this screen is, briefly", "focused": "the focused item", "done": true if the goal is ' +
