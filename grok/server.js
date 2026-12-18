@@ -989,6 +989,7 @@ async function navigate(goal, maxSteps) {
 // Grok's apple_tv tool.
 async function appleTv(a) {
   const act = a.action;
+  if (!['status', 'now_playing', 'apps', 'profiles', 'read_text', 'volume', 'captions'].includes(act)) pausedForGrok = false;   // Grok's own change stands
   const r = atvRemote();
   const mrp = () => { if (!ATV.air || !ATV.air.connected) throw new Error('not connected for playback yet'); return ATV.air; };
   // Playback: the app's own media commands (AirPlay/MRP) first, Companion's otherwise.
@@ -1241,11 +1242,33 @@ function learnMicKey(line) {
   log('mic button: learned key code', micKey);
 }
 
+// The Apple TV's sound goes to the soundbar untouched (eARC passthrough): the TV can't turn it down
+// for Grok, so the Apple TV is paused while Grok is open, and resumed after, unless Grok itself
+// changed what's playing.
+let pausedForGrok = false;
+async function pauseForGrok() {
+  try {
+    if (frontApp !== 'com.webos.app.hdmi1' || !ATV.air || !ATV.air.connected) return;
+    const np = ATV.air.nowPlaying();
+    if (!np || np.state !== 'playing') return;
+    await ATV.air.command('pause');
+    pausedForGrok = true;
+    log('apple tv: paused for Grok');
+  } catch (e) { log('apple tv: pause for Grok failed:', e.message); }
+}
+async function resumeAfterGrok() {
+  if (!pausedForGrok) return;
+  pausedForGrok = false;
+  try { await ATV.air.command('play'); log('apple tv: resumed after Grok'); }
+  catch (e) { log('apple tv: resume failed:', e.message); }
+}
+
 async function onMicPress(via) {
   const now = Date.now();
   if (now - lastPress < 600) return;
   if (via !== 'key' && now - keyPressAt < 2500) return;     // the log's copy of a press already handled
   lastPress = now;
+  pauseForGrok();
   startCapture(via === 'hilg' ? '"Hi LG"' : 'button', via === 'hilg' ? 'internal' : 'remote');
   if (!frozen) freezeFrames();
   const r = await luna('luna://com.webos.applicationManager/launch', { id: OVERLAY_APP });
@@ -1322,7 +1345,7 @@ function followSyslog() {
           line.indexOf('starfish.keyfilters') >= 0) homeEvent(line, 'launch');
       // The overlay went away (however it closed): the sound comes back, the frames roll again.
       if (line.indexOf('NL_VSC') >= 0 && line.indexOf('"' + OVERLAY_APP + '"') >= 0 && line.indexOf('"visible":false') >= 0) {
-        overlayVisible = false; duck(false); unfreezeFrames();
+        overlayVisible = false; duck(false); unfreezeFrames(); resumeAfterGrok();
       }
       if (line.indexOf('NL_VSC') >= 0 && line.indexOf('"' + OVERLAY_APP + '"') >= 0 && line.indexOf('"visible":true') >= 0) overlayVisible = true;
       // The compositor's own word on which full-screen app became visible.
@@ -1521,7 +1544,7 @@ http.createServer(async (req, res) => {
     if (url === '/bench/stat') { res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors)); return res.end(JSON.stringify({ fps: benchFps, mode: benchMode, frameMs: FRAME_EVERY_MS, captured: framesCaptured, frozen: !!frozen, framing, tvOn, front: frontApp, screen: settings().screen })); }
     if (url === '/remote/key') { onRemoteKey(parseInt(new URL(req.url, 'http://x').searchParams.get('code') || '0', 10)); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/log') { log('page:', (new URL(req.url, 'http://x').searchParams.get('m') || '').slice(0, 3000)); res.writeHead(200, cors); return res.end('ok'); }
-    if (url === '/hidden') { overlayVisible = false; duck(false); unfreezeFrames(); log('overlay hidden (kept loaded)'); res.writeHead(200, cors); return res.end('ok'); }
+    if (url === '/hidden') { overlayVisible = false; duck(false); unfreezeFrames(); resumeAfterGrok(); log('overlay hidden (kept loaded)'); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/preload') { duck(false); unfreezeFrames(); preload(1500); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/mic/stop') { if (cap && cap.claimed) endCapture(cap, 'asked'); res.writeHead(200, cors); return res.end('ok'); }
     res.writeHead(404, cors); res.end('not found');

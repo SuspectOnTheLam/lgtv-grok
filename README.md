@@ -339,3 +339,10 @@ bin/tvsh 'tail -20 /var/lib/tvweb/tvweb.log'
   80,000 samples/s with images at fifths); channel 0 is kept as 16 kHz mono, with automatic gain.
 - The mic button still uses the remote's mic. Its key code (428 on the MR23) is learned from the
   first press and then read straight from `tv/remote-grab.py`, ~0.9 s sooner than LG's log.
+
+## While Grok listens on the Apple TV
+
+The soundbar gets the Apple TV's sound untouched (eARC passthrough of Dolby), so the TV can't turn it
+down (the ducking finds no stream it can change). Instead, when Grok opens (mic button or "Hi LG")
+while the Apple TV is playing, the helper pauses it over the AirPlay/MRP connection, and plays it
+again when Grok closes, unless Grok itself changed playback in between.
