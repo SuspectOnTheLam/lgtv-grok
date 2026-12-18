@@ -335,7 +335,7 @@ bin/tvsh 'tail -20 /var/lib/tvweb/tvweb.log'
   listening of its own, no API calls until Grok is open.
 - Grok then listens through the TV's far-field mic: `voiceinput startStreaming
   {"deviceType":"internal"}` gives LG's preprocessed (echo-cancelled) stream, **5 interleaved
-  16 kHz 16-bit channels** (found by playing a 1 kHz tone with `paplay` and reading the spectrum:
-  80,000 samples/s with images at fifths); channel 2 is kept as 16 kHz mono.
+  16 kHz 16-bit channels** (0, 1, 3 and 4 identical and cleanest, ~20 dB voice over noise; found by playing a 1 kHz tone with `paplay` and reading the spectrum:
+  80,000 samples/s with images at fifths); channel 0 is kept as 16 kHz mono, with automatic gain.
 - The mic button still uses the remote's mic. Its key code (428 on the MR23) is learned from the
   first press and then read straight from `tv/remote-grab.py`, ~0.9 s sooner than LG's log.

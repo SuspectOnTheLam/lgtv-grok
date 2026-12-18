@@ -661,8 +661,8 @@ function endCapture(c, why) {
 }
 
 // device: 'remote' (the Magic Remote's mic: 16 kHz mono) or 'internal' (the TV's far-field mic,
-// for "Hi LG": LG's preprocessed stream is 5 interleaved 16 kHz channels; channel 2 is kept).
-const FARFIELD_CHANNELS = 5, FARFIELD_KEEP = 2;
+// for "Hi LG": LG's preprocessed stream is 5 interleaved 16 kHz channels; channel 0 is kept).
+const FARFIELD_CHANNELS = 5, FARFIELD_KEEP = 0;   // 0,1,3,4: processed, ~20 dB voice over noise; 2: ~18 dB
 function startCapture(why, device) {
   if (cap) endCapture(cap, 'replaced');
   device = device || 'remote';
@@ -1276,10 +1276,26 @@ function dismissGrok(why) {
   });
 }
 
+// The system log, read as it grows: the kernel says when it changes (inotify), and a 250 ms check
+// backs that up (rotation, missed events). BusyBox's tail -F only looked once a second, which put
+// ~0.95 s between "Hi LG" (or a log-only key) and Grok.
 function followSyslog() {
-  const t = spawn('tail', ['-F', '-n', '0', SYSLOG]);
-  let buf = '';
-  t.stdout.on('data', (d) => {
+  let pos = 0, buf = '';
+  try { pos = fs.statSync(SYSLOG).size; } catch (e) {}
+  const read = () => {
+    let st;
+    try { st = fs.statSync(SYSLOG); } catch (e) { return; }
+    if (st.size < pos) pos = 0;                         // rotated or truncated
+    if (st.size === pos) return;
+    const len = Math.min(st.size - pos, 1 << 20), b = Buffer.alloc(len);
+    try { const fd = fs.openSync(SYSLOG, 'r'); fs.readSync(fd, b, 0, len, pos); fs.closeSync(fd); } catch (e) { return; }
+    pos += len;
+    onLog(b.toString('utf8'));
+  };
+  try { fs.watch(require('path').dirname(SYSLOG), (ev, name) => { if (!name || name === require('path').basename(SYSLOG)) read(); }); }
+  catch (e) { log('syslog: no inotify, polling only'); }
+  setInterval(read, 250);
+  function onLog(d) {
     buf += d;
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
@@ -1307,8 +1323,7 @@ function followSyslog() {
         if (m) setFront(m[1]);
       }
     }
-  });
-  t.on('exit', () => { log('syslog follower ended; restarting'); setTimeout(followSyslog, 2000); });
+  }
 }
 
 // ---- http ----------------------------------------------------------------------------------
