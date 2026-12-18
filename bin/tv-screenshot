@@ -1,0 +1,8 @@
+#!/bin/bash
+# Screenshot what the TV is showing (960x540 PNG) to this Mac.
+#   bin/tv-screenshot [out.png]
+set -euo pipefail
+OUT="${1:-tv-$(date +%Y%m%d-%H%M%S).png}"
+BIN="$(dirname "$0")"
+"$BIN/tvsh" 'rm -f /tmp/cap.png; luna-send -n 1 luna://com.webos.service.capture/executeOneShot "{\"path\":\"/tmp/cap.png\",\"method\":\"DISPLAY\",\"format\":\"PNG\",\"width\":960,\"height\":540}"' 6 | grep -a returnValue
+"$BIN/tv-pull" /tmp/cap.png "$OUT"

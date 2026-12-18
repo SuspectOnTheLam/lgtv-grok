@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Grok</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside>
+    <div id="brand"><span class="mark"></span>Grok</div>
+    <p class="lede">The voice assistant on your mic button.</p>
+    <div id="preview">
+      <div class="pv-screen"><div class="pv-orb"></div><div class="pv-glow"></div><div class="pv-caption"></div></div>
+      <div class="pv-label" id="pvLabel"></div>
+    </div>
+    <div id="status"></div>
+  </aside>
+
+  <main id="list"></main>
+
+  <!-- Signing in from a phone -->
+  <div id="sheet" class="hidden">
+    <div class="sheet-card">
+      <div class="sheet-title">Sign in with your phone</div>
+      <p>On a phone on the same Wi-Fi, open</p>
+      <div class="sheet-url" id="pairUrl"></div>
+      <p>and enter this code with your xAI API key (from console.x.ai):</p>
+      <div class="sheet-pin" id="pairPin"></div>
+      <p class="sheet-small" id="pairNote">Waiting for your phone… The code works for 10 minutes.</p>
+      <div class="sheet-hint">Press <b>Back</b> when you're done</div>
+    </div>
+  </div>
+
+  <!-- Typing a key on the TV -->
+  <div id="keySheet" class="hidden">
+    <div class="sheet-card">
+      <div class="sheet-title">Enter your xAI API key</div>
+      <p>Press OK to type it with the remote. It starts with <b>xai-</b>.</p>
+      <input id="keyInput" type="text" autocomplete="off" spellcheck="false" placeholder="xai-…">
+      <p class="sheet-small" id="keyNote">Press OK again when you're done, Back to cancel.</p>
+    </div>
+  </div>
+
+  <!-- A past conversation -->
+  <div id="convSheet" class="hidden">
+    <div class="conv-card-wrap">
+      <div class="sheet-title">Conversation</div>
+      <div id="convBody"></div>
+      <div class="sheet-hint">↑↓ to scroll · <b>Back</b> to the list</div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+  <audio id="player"></audio>
+  <script src="app.js"></script>
+</body>
+</html>

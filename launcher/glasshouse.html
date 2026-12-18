@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Glasshouse Home</title>
+<style>html,body{margin:0;height:100%;background:#000}</style>
+</head>
+<body>
+<script>
+/*
+ * Opens Glasshouse's own home screen (Glasshouse Minimal) from the vibehack launcher.
+ * Glasshouse only serves the chosen launcher, so this page (served as one of the vibehack
+ * launcher's files, at http://localhost:8080/home/launcher/glasshouse.html) loads the
+ * current /assets/home-minimal.html and runs it here with home-kit.js, as Glasshouse would.
+ * Home or Back goes back to the vibehack launcher.
+ */
+(function () {
+  function back() { location.replace('/home/launcher/'); }
+
+  // Runs inside the written page: document.open() drops this page's listeners.
+  function wire() {
+    function back() { location.replace('/home/launcher/'); }
+    document.addEventListener('webOSRelaunch', back, true);   // Home pressed
+    window.addEventListener('keydown', function (e) {
+      if (e.keyCode === 461 || e.keyCode === 27) {             // Back (461), Esc on a desktop
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        back();
+      }
+    }, true);
+  }
+
+  var x = new XMLHttpRequest();
+  x.open('GET', '/assets/home-minimal.html?t=' + Date.now(), true);
+  x.timeout = 8000;
+  x.onload = function () {
+    if (x.status !== 200) return back();
+    var tags = '<script src="/assets/home-kit.js"><\/script><script>(' + wire.toString() + ')();<\/script>';
+    var html = x.responseText;
+    html = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, function (m) { return m + tags; }) : tags + html;
+    document.open();
+    document.write(html);
+    document.close();
+  };
+  x.onerror = x.ontimeout = back;
+  x.send();
+})();
+</script>
+</body>
+</html>

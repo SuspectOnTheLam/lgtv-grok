@@ -1,0 +1,24 @@
+#!/bin/bash
+# Copy a file from the TV to this Mac. The Mac listens for one upload and the TV posts it with curl.
+# (Piping through nc truncates; the TV has no httpd applet.)
+#   bin/tv-pull /tmp/cap.png ./cap.png
+set -euo pipefail
+TV_HOST="${TV_HOST:?set TV_HOST to the IP address of your TV, e.g. export TV_HOST=192.168.1.50}"
+SRC="${1:?usage: $0 tv-path local-file}"; DEST="${2:?usage: $0 tv-path local-file}"
+MAC_IP="${MAC_IP:-$(ipconfig getifaddr en0 || ipconfig getifaddr en1)}"
+PORT=8768
+python3 -I -c '
+import http.server, sys
+out = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        open(out, "wb").write(data)
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok\n")
+http.server.HTTPServer(("0.0.0.0", int(sys.argv[2])), H).handle_request()
+' "$DEST" "$PORT" &
+sleep 1
+"$(dirname "$0")/tvsh" "curl -s -m 60 --data-binary @'$SRC' http://$MAC_IP:$PORT/" 8 >/dev/null
+wait
+ls -la "$DEST"

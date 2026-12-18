@@ -1,0 +1,1014 @@
+'use strict';
+/*
+ * grokvoice helper: runs on the TV (node 20) as root, listening on 127.0.0.1:8791 only.
+ *
+ * - The remote's microphone button: lginput2 logs each press to the system log as NL_BUTTON_CLICK
+ *   KEY_VOICE, which this follows. A press starts capturing the microphone at once and opens the Grok
+ *   overlay, or relaunches it if it is open (which makes it listen again). Glasshouse's "ai" remote
+ *   key is set to nothing, which keeps LG's own voice assistant off so its screen doesn't open.
+ * - The Grok overlay runs as com.webos.app.adoverlayex: LG's (unused) ad overlay app, with
+ *   /var/lib/grokvoice/overlay bind-mounted over its folder by the boot hook. As a trusted system
+ *   overlay it floats over live video (HDMI, YouTube); as a homebrew app the picture went black.
+ * - GET  /token      a short-lived xAI realtime client secret ({ value, expires_at }), minted with
+ *                    the API key in /var/lib/grokvoice/xai-key (root-only; the page never sees it)
+ * - GET  /mic        the microphone as raw 16 kHz 16-bit mono PCM: the capture a button press
+ *                    started (what was already heard first, then live), or a new capture. Ends when
+ *                    LG stops (its ~10 s limit or silence), on POST /mic/stop, or the page drops it.
+ * - POST /mic/stop
+ * - GET  /screen/describe  the frames from just before the press, described by a Grok vision model
+ *                          ({ text, frames }); ?q= asks something specific. Only when Grok calls
+ *                          look_at_screen (see "the screen" below).
+ * - POST /duck?on=1|0      turn whatever is playing down while Grok is up, and back
+ * - GET  /health
+ *
+ * LG's voice input (com.webos.service.voiceinput): startStreaming { deviceType: 'remote',
+ * subscribe: true } answers with a socketPath carrying the PCM, then state "voice stop" at the end.
+ * Until the remote's mic link is up (around a button press) it answers errorCode 2000, so it is
+ * asked again every 250 ms for up to 4 s. A stream not stopped blocks the next one (errorCode
+ * 3000), so every start comes after a stopStreaming. (As lib/havoice.js in Glasshouse found.)
+ */
+const http = require('http');
+const net = require('net');
+const fs = require('fs');
+const { spawn, execFile } = require('child_process');
+
+const PORT = 8791;
+const appletv = require('./appletv');
+const ATV_FILE = '/var/lib/grokvoice/appletv.json';   // { device: { name, host, port }, creds }
+const OVERLAY_APP = 'com.webos.app.adoverlayex';
+const SYSLOG = '/tmp/var/log/messages';
+const KEY_FILE = '/var/lib/grokvoice/xai-key';
+const API = 'https://api.x.ai/v1/realtime/client_secrets';
+const VOICE = 'luna://com.webos.service.voiceinput';
+const MIC_WAIT_MS = 4000, MIC_RETRY_MS = 250, MIC_MAX_MS = 15000;
+const UNCLAIMED_MS = 10000;                            // a press's capture nobody asked for is dropped
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+function luna(uri, payload) {
+  return new Promise((resolve) => {
+    execFile('luna-send', ['-n', '1', '-w', '3000', uri, JSON.stringify(payload)], { timeout: 5000 },
+      (err, out) => { try { resolve(JSON.parse(out)); } catch (e) { resolve({ returnValue: false, errorText: String(err || out) }); } });
+  });
+}
+
+// ---- token ---------------------------------------------------------------------------------
+
+async function token() {
+  const key = fs.readFileSync(KEY_FILE, 'utf8').trim();
+  const r = await fetch(API, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expires_after: { seconds: 600 } })
+  });
+  const body = await r.text();
+  if (!r.ok) throw new Error('xAI ' + r.status + ': ' + body.slice(0, 200));
+  return body;
+}
+
+// ---- the screen ----------------------------------------------------------------------------
+/*
+ * A rolling buffer of what's on screen: a small frame every FRAME_EVERY_MS, the last KEEP_FRAMES
+ * kept in memory on the TV and sent nowhere. A mic press freezes it (what was on before the
+ * overlay appeared, so the overlay is never in it); it rolls again once the overlay closes. Only if
+ * Grok calls look_at_screen do the frozen frames go to a Grok vision model, in order, as a short
+ * "video". Waiting costs no API credits.
+ */
+const SHOT = '/tmp/grok-frame.jpg';
+const VISION_MODEL = 'grok-4.20-0309-non-reasoning';
+const FRAME_EVERY_MS = 1000, KEEP_FRAMES = 12, SEND_FRAMES = 8, MAX_FRAME_AGE_MS = 30000;
+const APP_NAMES = { 'com.webos.app.hdmi1': 'HDMI 1, the Apple TV', 'com.webos.app.hdmi2': 'HDMI 2, the Sonos sound bar',
+  'com.webos.app.hdmi3': 'HDMI 3', 'com.webos.app.hdmi4': 'HDMI 4, the PS5', 'com.webos.app.home': 'the home screen',
+  'youtube.leanback.v4': 'YouTube', 'com.webos.app.livetv': 'Live TV' };
+let frames = [];          // { at, app, image (base64 JPEG) }, oldest first
+let frozen = null;        // { at, frames, described: Promise|null } while the overlay is up
+let framing = false;
+
+// What's in front and whether the TV is on, followed rather than asked for each frame: one capture
+// call per frame keeps the frames close together.
+let frontApp = '', prevFront = '', frontAt = 0, tvOn = true;
+// What was in front when Home was pressed: LG's Home may already have taken over by the time the
+// press reaches the log.
+function frontBeforeHome() {
+  return frontApp === 'com.webos.app.home' && Date.now() - frontAt < 1500 ? prevFront : frontApp;
+}
+function followFront() {
+  const t = spawn('luna-send', ['-i', 'luna://com.webos.applicationManager/getForegroundAppInfo', '{"subscribe":true}']);
+  let buf = '';
+  t.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      const m = /"appId"\s*:\s*"([^"]*)"/.exec(line);
+      if (m && m[1] && m[1] !== OVERLAY_APP && m[1] !== frontApp) { prevFront = frontApp; frontApp = m[1]; frontAt = Date.now(); }
+    }
+  });
+  t.on('exit', () => setTimeout(followFront, 2000));
+}
+async function checkPower() {
+  const pw = await luna('luna://com.webos.service.tvpower/power/getPowerState', {});
+  tvOn = !pw.state || pw.state === 'Active' || pw.state === 'Screen Saver';
+  if (!tvOn) frames = [];
+  setTimeout(checkPower, 10000);
+}
+
+async function grabFrame() {
+  const app = frontApp;
+  if (!app || !tvOn) return null;
+  try { fs.unlinkSync(SHOT); } catch (e) {}
+  const r = await luna('luna://com.webos.service.capture/executeOneShot',
+    { path: SHOT, method: 'DISPLAY', format: 'JPEG', width: 960, height: 540 });
+  if (r.returnValue === false || !fs.existsSync(SHOT)) return null;
+  return { at: Date.now(), app, image: fs.readFileSync(SHOT).toString('base64') };
+}
+
+async function rollFrames() {
+  if (!frozen && !framing && settings().screen) {
+    framing = true;
+    try {
+      const f = await grabFrame();
+      if (f && !frozen) { frames.push(f); if (frames.length > KEEP_FRAMES) frames.shift(); }
+    } catch (e) {}
+    framing = false;
+  }
+  setTimeout(rollFrames, FRAME_EVERY_MS);
+}
+
+function freezeFrames() {
+  const recent = frames.filter((f) => Date.now() - f.at < MAX_FRAME_AGE_MS);
+  // Spread over the buffer: SEND_FRAMES frames from the last few seconds up to the press.
+  let pick = recent;
+  if (recent.length > SEND_FRAMES) {
+    pick = [];
+    for (let i = 0; i < SEND_FRAMES; i++) pick.push(recent[Math.round(i * (recent.length - 1) / (SEND_FRAMES - 1))]);
+  }
+  frozen = { at: Date.now(), frames: pick, described: null };
+  const span = pick.length > 1 ? ((pick[pick.length - 1].at - pick[0].at) / 1000).toFixed(1) + ' s' : 'a single frame';
+  log('frames frozen:', pick.length, 'over', span);
+}
+// The buffer is kept: a press soon after still has the seconds before it.
+function unfreezeFrames() { frozen = null; }
+
+async function describe(shots, question) {
+  const key = fs.readFileSync(KEY_FILE, 'utf8').trim();
+  const last = shots[shots.length - 1];
+  const where = APP_NAMES[last.app] || last.app || 'unknown';
+  const span = ((last.at - shots[0].at) / 1000).toFixed(0);
+  const content = shots.map((f) => ({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + f.image, detail: 'high' } }));
+  content.push({ type: 'text', text: (shots.length > 1
+      ? shots.length + ' frames of the TV screen, oldest first, over the last ' + span + ' seconds. '
+      : 'The TV screen. ') + 'It is showing: ' + where + '.' +
+    (question ? ' The user asks: ' + question : ' Describe what is on screen and what is happening.') });
+  const r = await fetch('https://api.x.ai/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: VISION_MODEL,
+      max_tokens: 400,
+      messages: [
+        { role: 'system', content: 'You describe a living-room TV screen for a voice assistant that cannot see it. ' +
+          'Be concrete: identify the app, show, movie, game, channel or menu if you can, read out important on-screen ' +
+          'text (titles, scores, captions, names), and say what is happening, including what changes across the ' +
+          'frames. The last frame is what was on screen when the user spoke. If the picture is black or blank, say ' +
+          'so: protected video sometimes cannot be captured. Plain prose, 2 to 6 sentences.' },
+        { role: 'user', content }
+      ]
+    })
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('vision ' + r.status + ': ' + JSON.stringify(body).slice(0, 200));
+  return ((body.choices && body.choices[0] && body.choices[0].message && body.choices[0].message.content) || '').trim();
+}
+
+async function screenDescription(q) {
+  if (!frozen || !frozen.frames.length) {          // opened without a press, or nothing buffered yet
+    const f = await grabFrame();
+    frozen = { at: Date.now(), frames: f ? [f] : [], described: null };
+  }
+  if (!frozen.frames.length) throw new Error('nothing captured');
+  if (q) return describe(frozen.frames, q);
+  if (!frozen.described) {
+    frozen.described = describe(frozen.frames, '');
+    frozen.described.catch(() => { if (frozen) frozen.described = null; });
+  }
+  return frozen.described;
+}
+
+// ---- ducking --------------------------------------------------------------------------------
+/*
+ * While Grok is up, whatever is playing drops to DUCK_VOLUME: LG's audio service sets the input
+ * volume of each playing pipeline (com.webos.service.audio/UMI/setInputVolume { streamType,
+ * pipelineId, volume }); Grok's own Web Audio isn't one of them, so it stays at full volume.
+ */
+const DUCK_VOLUME = 8;            // % of normal: the show is just audible under Grok
+let ducked = [];          // pipeline ids turned down
+let duckTimer = null;
+
+function pipelines() {
+  return new Promise((resolve) => {
+    execFile('luna-send', ['-n', '1', '-w', '3000', 'luna://com.webos.media/getActivePipelines', '{}'], { timeout: 5000 },
+      (err, out) => { try { resolve(JSON.parse(out)); } catch (e) { resolve([]); } });
+  });
+}
+
+async function setPipelineVolume(id, volume) {
+  for (const streamType of ['umimedia', 'umilivetv', 'umitv']) {
+    const r = await luna('luna://com.webos.service.audio/UMI/setInputVolume', { streamType, pipelineId: id, volume });
+    if (r.returnValue) return true;
+  }
+  return false;
+}
+
+async function duck(on) {
+  clearTimeout(duckTimer);
+  if (on) {
+    // What's playing: the foreground app's pipelines (HDMI ones aren't flagged is_foreground).
+    const list = (await pipelines()).filter((p) => p && p.id && (p.is_foreground || (frontApp && p.currentAppId === frontApp)));
+    const done = [];
+    const level = settings().duck;
+    if (level >= 100) return;
+    for (const p of list) if (await setPipelineVolume(p.id, level)) done.push(p.id);
+    ducked = Array.from(new Set(ducked.concat(done)));
+    duckTimer = setTimeout(() => duck(false), 120000);   // never left down
+    log('ducked', done.length ? done.join(', ') : '(nothing playing)');
+  } else if (ducked.length) {
+    const ids = ducked; ducked = [];
+    for (const id of ids) await setPipelineVolume(id, 100);
+    log('unducked', ids.join(', '));
+  }
+}
+
+// ---- settings -------------------------------------------------------------------------------
+/*
+ * /var/lib/grokvoice/settings.json, changed by the Grok Settings app (com.local.grok.settings)
+ * and read by the overlay each time it opens. The API key is the "account": the app sees only
+ * whether one is set, its name and its last characters. A key can also come from a phone, through
+ * a page on the home network (PHONE_PORT) that needs the code shown on the TV.
+ */
+const SETTINGS_FILE = '/var/lib/grokvoice/settings.json';
+const PREVIEW_DIR = '/var/lib/grokvoice/previews';
+const PHONE_PORT = 8793;
+const DEFAULTS = { voice: 'eve', style: 'orb', textSize: 'medium', duck: 8, closeAfter: 5, screen: true, voiceLevel: 1 };
+const CHOICES = { style: ['orb', 'glow'], textSize: ['small', 'medium', 'large'], duck: [100, 40, 20, 8, 0],
+                  closeAfter: [3, 5, 10, 20], voiceLevel: [0.6, 1, 1.5] };
+
+function settings() {
+  let st = {};
+  try { st = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); } catch (e) {}
+  return Object.assign({}, DEFAULTS, st);
+}
+function saveSettings(patch) {
+  const st = settings();
+  for (const k of Object.keys(DEFAULTS)) {
+    if (!(k in patch)) continue;
+    const v = patch[k];
+    if (k === 'voice' && typeof v === 'string' && /^[a-z0-9_-]{2,40}$/.test(v)) st.voice = v;
+    else if (k === 'screen') st.screen = !!v;
+    else if (CHOICES[k] && CHOICES[k].indexOf(v) >= 0) st[k] = v;
+  }
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(st, null, 2));
+  return st;
+}
+
+async function keyInfo(key) {
+  const r = await fetch('https://api.x.ai/v1/api-key', { headers: { Authorization: 'Bearer ' + key } });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d.api_key_blocked || d.api_key_disabled || d.team_blocked) throw new Error(r.ok ? 'that key is blocked or disabled' : 'xAI did not accept that key');
+  return d;
+}
+let keyCache = null;
+async function accountInfo() {
+  let key = '';
+  try { key = fs.readFileSync(KEY_FILE, 'utf8').trim(); } catch (e) {}
+  if (!key) return { set: false };
+  if (!keyCache || keyCache.key !== key) {
+    let name = '';
+    try { name = (await keyInfo(key)).name || ''; } catch (e) { name = '(not working: ' + e.message + ')'; }
+    keyCache = { key, name };
+  }
+  return { set: true, name: keyCache.name, ends: '…' + key.slice(-4) };
+}
+async function setKey(key) {
+  key = String(key || '').trim();
+  if (!key) { try { fs.unlinkSync(KEY_FILE); } catch (e) {} keyCache = null; return { set: false }; }
+  if (!/^xai-[A-Za-z0-9]{20,}$/.test(key)) throw new Error('that doesn\u2019t look like an xAI API key (xai-…)');
+  await keyInfo(key);
+  fs.writeFileSync(KEY_FILE, key, { mode: 0o600 });
+  keyCache = null;
+  log('API key changed');
+  return accountInfo();
+}
+
+let voicesCache = null;
+async function voices() {
+  if (voicesCache) return voicesCache;
+  const key = fs.readFileSync(KEY_FILE, 'utf8').trim();
+  const d = await getJsonAuth('https://api.x.ai/v1/tts/voices', key);
+  voicesCache = (d.voices || []).map((v) => ({ id: v.voice_id, name: v.name, gender: v.gender }));
+  return voicesCache;
+}
+async function getJsonAuth(url, key) {
+  const r = await fetch(url, { headers: { Authorization: 'Bearer ' + key } });
+  if (!r.ok) throw new Error(url + ' ' + r.status);
+  return r.json();
+}
+async function preview(voice) {
+  if (!/^[a-z0-9_-]{2,40}$/.test(voice)) throw new Error('bad voice');
+  const file = PREVIEW_DIR + '/' + voice + '.mp3';
+  if (fs.existsSync(file)) return fs.readFileSync(file);
+  const key = fs.readFileSync(KEY_FILE, 'utf8').trim();
+  const name = voice.charAt(0).toUpperCase() + voice.slice(1);
+  const r = await fetch('https://api.x.ai/v1/tts', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Hi, I\u2019m ' + name + '. Press the mic button and ask me anything.', voice_id: voice, language: 'en' })
+  });
+  if (!r.ok) throw new Error('preview ' + r.status);
+  const buf = Buffer.from(await r.arrayBuffer());
+  fs.mkdirSync(PREVIEW_DIR, { recursive: true });
+  fs.writeFileSync(file, buf);
+  return buf;
+}
+
+// Pairing a phone: a 6-digit code, good for 10 minutes, for the page on the home network.
+let pairing = null;
+async function startPairing() {
+  const net = await luna('luna://com.palm.connectionmanager/getStatus', {});
+  const ip = (net.wifi && net.wifi.ipAddress) || (net.wired && net.wired.ipAddress) || '';
+  pairing = { pin: String(Math.floor(100000 + Math.random() * 900000)), until: Date.now() + 600000, tries: 0 };
+  return { url: 'http://' + ip + ':' + PHONE_PORT, pin: pairing.pin, minutes: 10 };
+}
+const PHONE_PAGE = '<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">' +
+  '<title>Grok on the TV</title><style>body{font:17px -apple-system,system-ui,sans-serif;background:#0b0b0e;color:#eee;' +
+  'margin:0;padding:28px}h1{font-size:22px;font-weight:600}p{color:#aaa}input,button{width:100%;box-sizing:border-box;' +
+  'font:inherit;padding:14px;margin:8px 0;border-radius:12px;border:1px solid #333;background:#16161b;color:#fff}' +
+  'button{background:#fff;color:#000;font-weight:600;border:0}#m{margin-top:14px}</style></head><body>' +
+  '<h1>Grok on the TV</h1><p>Enter the code shown on the TV and your xAI API key (from console.x.ai).</p>' +
+  '<input id=p inputmode=numeric placeholder="Code from the TV" autocomplete=off>' +
+  '<input id=k placeholder="xai-…" autocomplete=off autocapitalize=off spellcheck=false>' +
+  '<button onclick="go()">Save on the TV</button><div id=m></div><script>function go(){var m=document.getElementById("m");' +
+  'm.textContent="Checking…";fetch("/key",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(' +
+  '{pin:document.getElementById("p").value,key:document.getElementById("k").value})}).then(function(r){return r.json()})' +
+  '.then(function(d){m.textContent=d.error?("Not saved: "+d.error):"Saved. You can close this page.";' +
+  'if(!d.error)document.getElementById("k").value=""})}</script></body></html>';
+
+http.createServer(async (req, res) => {
+  const url = req.url.split('?')[0];
+  if (req.method === 'GET' && url === '/') { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end(PHONE_PAGE); }
+  if (req.method === 'POST' && url === '/key') {
+    let body = '';
+    for await (const c of req) { body += c; if (body.length > 4096) break; }
+    let out;
+    try {
+      const { pin, key } = JSON.parse(body || '{}');
+      if (!pairing || Date.now() > pairing.until) throw new Error('the code has expired: open Grok Settings on the TV again');
+      if (++pairing.tries > 5) { pairing = null; throw new Error('too many tries: open Grok Settings on the TV again'); }
+      if (String(pin).trim() !== pairing.pin) throw new Error('wrong code');
+      if (!String(key || '').trim()) throw new Error('no key');
+      out = await setKey(key);
+      pairing = null;
+    } catch (e) { out = { error: e.message }; }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify(out));
+  }
+  res.writeHead(404); res.end();
+}).listen(PHONE_PORT, '0.0.0.0', () => log('phone pairing page on port ' + PHONE_PORT));
+
+// ---- tools: the TV, its location, the weather -------------------------------------------------
+/*
+ * Grok's function tools, run here as POST /tool { name, args } -> JSON for Grok. Everything is
+ * read from or done on the TV itself (luna), except the weather and finding where the TV is
+ * (Open-Meteo, free, no key; the postal code's first three characters to Zippopotam once).
+ */
+const LOCATION_FILE = '/var/lib/grokvoice/location.json';
+const WEATHER_CODES = { 0: 'clear', 1: 'mostly clear', 2: 'partly cloudy', 3: 'overcast', 45: 'fog', 48: 'freezing fog',
+  51: 'light drizzle', 53: 'drizzle', 55: 'heavy drizzle', 56: 'freezing drizzle', 57: 'freezing drizzle',
+  61: 'light rain', 63: 'rain', 65: 'heavy rain', 66: 'freezing rain', 67: 'freezing rain',
+  71: 'light snow', 73: 'snow', 75: 'heavy snow', 77: 'snow grains', 80: 'rain showers', 81: 'rain showers',
+  82: 'heavy rain showers', 85: 'snow showers', 86: 'heavy snow showers', 95: 'thunderstorm', 96: 'thunderstorm with hail', 99: 'thunderstorm with hail' };
+
+async function getJson(url) {
+  const r = await fetch(url, { headers: { 'User-Agent': 'tv-grokvoice/1.0' } });
+  if (!r.ok) throw new Error(url.split('?')[0] + ' ' + r.status);
+  return r.json();
+}
+
+async function tvLocation() {
+  try { return JSON.parse(fs.readFileSync(LOCATION_FILE, 'utf8')); } catch (e) {}
+  const opt = await luna('luna://com.webos.settingsservice/getSystemSettings', { category: 'option', keys: ['zipcode', 'country'] });
+  const tz = await luna('luna://com.palm.systemservice/getPreferences', { keys: ['timeZone'] });
+  const zone = (tz.timeZone || {});
+  const zip = String((opt.settings || {}).zipcode || '').replace(/\s/g, '').toUpperCase();
+  const cc = zone.CountryCode || 'CA';
+  let loc = null;
+  if (zip) {
+    try {
+      const z = await getJson('https://api.zippopotam.us/' + cc + '/' + encodeURIComponent(cc === 'CA' ? zip.slice(0, 3) : zip));
+      const p = z.places && z.places[0];
+      if (p) loc = { name: p['place name'], region: p['state abbreviation'] || p.state, country: z.country,
+                     latitude: +p.latitude, longitude: +p.longitude };
+    } catch (e) { log('postal lookup failed:', e.message); }
+  }
+  if (!loc && zone.City) {
+    const g = await getJson('https://geocoding-api.open-meteo.com/v1/search?count=1&name=' + encodeURIComponent(zone.City));
+    const p = g.results && g.results[0];
+    if (p) loc = { name: p.name, region: p.admin1, country: p.country, latitude: p.latitude, longitude: p.longitude };
+  }
+  if (!loc) throw new Error('could not work out where the TV is');
+  loc.timezone = zone.ZoneID || 'auto';
+  fs.writeFileSync(LOCATION_FILE, JSON.stringify(loc));
+  return loc;
+}
+
+async function weather(place, days) {
+  let loc = await tvLocation();
+  if (place) {
+    const g = await getJson('https://geocoding-api.open-meteo.com/v1/search?count=1&name=' + encodeURIComponent(place));
+    const p = g.results && g.results[0];
+    if (!p) throw new Error('no place called ' + place);
+    loc = { name: p.name, region: p.admin1, country: p.country, latitude: p.latitude, longitude: p.longitude, timezone: p.timezone || 'auto' };
+  }
+  const n = Math.max(1, Math.min(7, days || 5));
+  const w = await getJson('https://api.open-meteo.com/v1/forecast?latitude=' + loc.latitude + '&longitude=' + loc.longitude +
+    '&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day' +
+    '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max' +
+    '&timezone=' + encodeURIComponent(loc.timezone || 'auto') + '&forecast_days=' + n);
+  const c = w.current || {}, d = w.daily || {};
+  return {
+    place: [loc.name, loc.region].filter(Boolean).join(', '),
+    units: { temperature: '°C', wind: 'km/h' },
+    now: { temperature: Math.round(c.temperature_2m), feels_like: Math.round(c.apparent_temperature),
+           condition: WEATHER_CODES[c.weather_code] || 'unknown', code: c.weather_code, is_day: !!c.is_day,
+           humidity: c.relative_humidity_2m, wind: Math.round(c.wind_speed_10m) },
+    days: (d.time || []).map((t, i) => ({ date: t, high: Math.round(d.temperature_2m_max[i]), low: Math.round(d.temperature_2m_min[i]),
+           condition: WEATHER_CODES[d.weather_code[i]] || 'unknown', code: d.weather_code[i],
+           chance_of_precipitation: d.precipitation_probability_max ? d.precipitation_probability_max[i] : null }))
+  };
+}
+
+const INPUT_NAMES = { 'com.webos.app.hdmi1': 'Apple TV (HDMI 1)', 'com.webos.app.hdmi2': 'Sonos sound bar (HDMI 2)',
+  'com.webos.app.hdmi3': 'HDMI 3', 'com.webos.app.hdmi4': 'PS5 (HDMI 4)', 'com.webos.app.livetv': 'Live TV' };
+// The names set on the TV, when it can say, as "Label (HDMI n)".
+async function refreshInputNames() {
+  const r = await luna('luna://com.webos.service.eim/getAllInputStatus', {});
+  for (const d of r.devices || []) {
+    if (!d.appId || !d.label) continue;
+    INPUT_NAMES[d.appId] = /^HDMI \d$/.test(d.label) ? d.label : d.label + ' (HDMI ' + d.port + ')';
+  }
+}
+
+async function launchPoints() {
+  const r = await luna('luna://com.webos.applicationManager/listLaunchPoints', {});
+  return (r.launchPoints || []).map((p) => ({ id: p.id, title: p.title }));
+}
+
+function fuzzy(list, name, key) {
+  const q = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!q) return null;
+  const norm = (x) => String(x[key] || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return list.find((x) => norm(x) === q) || list.find((x) => norm(x).startsWith(q)) ||
+         list.find((x) => norm(x).includes(q)) || list.find((x) => q.includes(norm(x)) && norm(x).length > 2) || null;
+}
+
+async function tvInfo() {
+  await refreshInputNames().catch(() => {});
+  const [fg, vol, pw, net, apps, tz] = await Promise.all([
+    luna('luna://com.webos.applicationManager/getForegroundAppInfo', {}),
+    luna('luna://com.webos.service.audio/master/getVolume', {}),
+    luna('luna://com.webos.service.tvpower/power/getPowerState', {}),
+    luna('luna://com.palm.connectionmanager/getStatus', {}),
+    launchPoints(),
+    luna('luna://com.palm.systemservice/getPreferences', { keys: ['timeZone'] })
+  ]);
+  const byId = {}; apps.forEach((a) => { byId[a.id] = a.title; });
+  const v = vol.volumeStatus || {};
+  let loc = null; try { loc = await tvLocation(); } catch (e) {}
+  return {
+    now: new Date().toLocaleString('en-CA', { timeZone: (tz.timeZone || {}).ZoneID || 'America/Toronto', dateStyle: 'full', timeStyle: 'short' }),
+    location: loc ? [loc.name, loc.region, loc.country].filter(Boolean).join(', ') : null,
+    on_screen: INPUT_NAMES[fg.appId] || byId[fg.appId] || fg.appId,
+    volume: v.volume, muted: !!v.muteStatus, sound_output: v.soundOutput === 'external_arc' ? 'Sonos sound bar (HDMI ARC)' : v.soundOutput,
+    power: pw.state,
+    network: net.wifi && net.wifi.state === 'connected' ? 'Wi-Fi ' + (net.wifi.ssid || '') : net.wired && net.wired.state === 'connected' ? 'Ethernet' : 'offline',
+    tv: 'LG OLED, webOS',
+    inputs: Object.values(INPUT_NAMES),
+    apps: apps.filter((a) => !/^com\.webos\.app\.(hdmi|livetv)/.test(a.id)).map((a) => a.title)
+  };
+}
+
+// ---- everything else the TV knows: Glasshouse's read-only API, and LG's own system details ----
+const DETAIL_SECTIONS = {
+  model: null,                       // LG's own: model, firmware, serial (and when it was made), panel
+  system: 'sysinfo', stats: 'stats', cpu: 'cpu', storage: 'storage', processes: 'processes',
+  panel: 'oledcare', activity: 'tv-activity', history: 'history', screen_time: 'screentime',
+  picture: 'picture', audio: 'audio', hdmi: 'hdmi', inputs: 'inputs', apps: 'apps', remotes: 'remotes',
+  remote_keys: 'remotekeys', services: 'services', lg_settings: 'lgsettings', privacy: 'privacy',
+  game: 'game', screensaver: 'screensaver', idle_power_off: 'idlepoweroff', quick_access: 'quickaccess',
+  now_playing: 'home/now', home_info: 'home/info', news: 'news', network: 'local-connectivity',
+  glasshouse: 'caps'
+};
+const SECRET = /token|password|passwd|secret|api_?key|apikey|cookie|pin$|^pin|credential|auth/i;
+// Small enough for the voice model: secrets out, long lists and deep trees cut down.
+function tidy(v, depth) {
+  if (Array.isArray(v)) return (depth > 5 ? [] : v.slice(0, 25).map((x) => tidy(x, depth + 1))).concat(v.length > 25 ? ['…' + (v.length - 25) + ' more'] : []);
+  if (v && typeof v === 'object') {
+    if (depth > 5) return '…';
+    const o = {};
+    for (const k of Object.keys(v)) if (!SECRET.test(k) && k !== 'writable' && k !== 'ok') o[k] = tidy(v[k], depth + 1);
+    return o;
+  }
+  return typeof v === 'string' && v.length > 300 ? v.slice(0, 300) + '…' : v;
+}
+async function tvDetails(section) {
+  if (!(section in DETAIL_SECTIONS)) throw new Error('section must be one of: ' + Object.keys(DETAIL_SECTIONS).join(', '));
+  if (section === 'model') {
+    const [sys, maker, cell, utt, temp, refresh, errs] = await Promise.all([
+      luna('luna://com.webos.service.tv.systemproperty/getSystemInfo', { keys: ['modelName', 'firmwareVersion', 'sdkVersion', 'boardType', 'UHD', 'serialNumber'] }),
+      luna('luna://com.webos.service.panelcontroller/getPanelMakerInfo', {}),
+      luna('luna://com.webos.service.panelcontroller/getOledCellInfo', {}),
+      luna('luna://com.webos.service.oledepl/getOledPanelUTT', {}),
+      luna('luna://com.webos.service.oledepl/getPanelTemperature', {}),
+      luna('luna://com.webos.service.oledepl/getPixelRefresherInfoList', {}),
+      luna('luna://com.webos.service.panelcontroller/getOledPanelErrorHistoryList', {})
+    ]);
+    const serial = sys.serialNumber || '';
+    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    const mm = parseInt(serial.slice(1, 3), 10);
+    return {
+      model: sys.modelName, firmware: sys.firmwareVersion, webos_sdk: sys.sdkVersion, board: sys.boardType, uhd: sys.UHD,
+      serial,
+      manufactured_estimate: /^\d\d\d/.test(serial) && mm >= 1 && mm <= 12
+        ? months[mm - 1] + ' 202' + serial[0] + ' (estimated from the serial number: LG serials start with the year\u2019s last digit and the month)' : null,
+      panel: { maker: maker.name, cell: cell.cellInfo, oled_panel_utt: utt.oledPanelUTT, temperature_raw: temp.tempMSB,
+               pixel_refresher: refresh.returnValue ? { short_runs: refresh.offrsCount, long_runs: refresh.jbCount } : null,
+               panel_errors_recorded: errs.totalErrorCount }
+    };
+  }
+  const r = await fetch('http://127.0.0.1:8080/api/' + DETAIL_SECTIONS[section]);
+  const d = await r.json().catch(() => ({ error: 'not JSON' }));
+  let out = JSON.stringify(tidy(d, 0));
+  if (out.length > 9000) out = out.slice(0, 9000) + '…(cut)';
+  return { section, data: JSON.parse(out.endsWith('…(cut)') ? JSON.stringify(out) : out) };
+}
+
+async function runTool(name, a) {
+  a = a || {};
+  switch (name) {
+    case 'get_tv_info': return tvInfo();
+    case 'get_tv_details': return tvDetails(a.section);
+    case 'get_weather': return weather(a.place, a.days);
+    case 'set_volume': {
+      if (typeof a.mute === 'boolean') {
+        const r = await luna('luna://com.webos.service.audio/master/muteVolume', { muteStatus: a.mute });
+        if (r.returnValue === false) throw new Error(r.errorText || 'mute failed');
+      }
+      if (typeof a.level === 'number' || typeof a.change === 'number') {
+        const cur = ((await luna('luna://com.webos.service.audio/master/getVolume', {})).volumeStatus || {}).volume || 0;
+        const level = Math.max(0, Math.min(100, Math.round(typeof a.level === 'number' ? a.level : cur + a.change)));
+        const r = await luna('luna://com.webos.service.audio/master/setVolume', { volume: level });
+        if (r.returnValue === false) throw new Error(r.errorText || 'volume failed');
+        return { volume: level };
+      }
+      return { ok: true };
+    }
+    case 'open_app': {
+      const app = fuzzy(await launchPoints(), a.name, 'title');
+      if (!app) throw new Error('no app called ' + a.name);
+      const r = await luna('luna://com.webos.applicationManager/launch', { id: app.id });
+      if (r.returnValue === false) throw new Error(r.errorText || 'could not open it');
+      return { opened: app.title };
+    }
+    case 'switch_input': {
+      await refreshInputNames().catch(() => {});
+      const list = Object.keys(INPUT_NAMES).map((id) => ({ id, title: INPUT_NAMES[id] }));
+      const inp = fuzzy(list, a.name, 'title') || fuzzy(list, String(a.name).replace(/hdmi\s*/i, 'HDMI '), 'title');
+      if (!inp) throw new Error('no input called ' + a.name);
+      await luna('luna://com.webos.applicationManager/launch', { id: inp.id });
+      return { switched_to: inp.title };
+    }
+    case 'tv_power': {
+      // luna() never throws: check LG's answer, or Grok is told it worked when it didn't.
+      let r;
+      if (a.action === 'screen_off') r = await luna('luna://com.webos.service.tvpower/power/turnOffScreen', {});
+      else if (a.action === 'off') {
+        // This firmware has powerOff (no turnOff). Off a moment after the reply, so Grok can answer.
+        setTimeout(() => luna('luna://com.webos.service.tvpower/power/powerOff', { reason: 'remoteKey' })
+          .then((x) => log('power off:', JSON.stringify(x))), 1500);
+        return { ok: true, note: 'turning off in a moment' };
+      } else throw new Error('action must be screen_off or off');
+      if (!r || r.returnValue === false) throw new Error((r && r.errorText) || 'the TV refused');
+      return { ok: true };
+    }
+  }
+  throw new Error('unknown tool ' + name);
+}
+
+// ---- microphone capture --------------------------------------------------------------------
+
+let cap = null;   // { chunks, bytes, client, sub, sock, timer, done, claimed, started }
+
+function endCapture(c, why) {
+  if (!c || c.done) return;
+  c.done = true;
+  clearTimeout(c.timer);
+  clearTimeout(c.unclaimed);
+  if (c.sub) c.sub.kill();
+  if (c.sock) c.sock.destroy();
+  luna(VOICE + '/stopStreaming', { deviceType: 'remote' });
+  if (c.client && !c.client.writableEnded) c.client.end();
+  log('mic stopped:', why, '(' + c.bytes + ' bytes)');
+}
+
+function startCapture(why) {
+  if (cap) endCapture(cap, 'replaced');
+  const c = cap = { chunks: [], bytes: 0, client: null, sub: null, sock: null, timer: null,
+                    done: false, claimed: false, started: Date.now() };
+  c.unclaimed = setTimeout(() => { if (!c.claimed) endCapture(c, 'nobody listened'); }, UNCLAIMED_MS);
+  log('mic start:', why);
+  luna(VOICE + '/stopStreaming', { deviceType: 'remote' }).then(() => attempt(c));
+  return c;
+}
+
+function attempt(c) {
+  if (c.done) return;
+  const sub = c.sub = spawn('luna-send', ['-i', VOICE + '/startStreaming', JSON.stringify({ deviceType: 'remote', subscribe: true })]);
+  let buf = '';
+  sub.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let r;
+      try { r = JSON.parse(line); } catch (e) { continue; }
+      handle(c, r);
+    }
+  });
+  sub.on('exit', () => { if (c.sub === sub) c.sub = null; });
+}
+
+function handle(c, r) {
+  if (c.done) return;
+  if (r.returnValue === false) {
+    if (c.sub) { c.sub.kill(); c.sub = null; }
+    if (Date.now() - c.started < MIC_WAIT_MS) c.timer = setTimeout(() => attempt(c), MIC_RETRY_MS);
+    else endCapture(c, 'no mic: ' + (r.errorCode || '') + ' ' + (r.errorText || ''));
+    return;
+  }
+  if (typeof r.socketPath === 'string' && r.socketPath && !c.sock) {
+    log('mic open after', Date.now() - c.started, 'ms');
+    const sock = c.sock = net.connect(r.socketPath);
+    sock.on('data', (d) => {
+      c.bytes += d.length;
+      if (c.client) c.client.write(d); else c.chunks.push(d);
+    });
+    sock.on('error', (e) => endCapture(c, 'socket error ' + e.message));
+    sock.on('close', () => endCapture(c, 'socket closed'));
+    clearTimeout(c.timer);
+    c.timer = setTimeout(() => endCapture(c, 'max length'), MIC_MAX_MS);
+  }
+  if (r.state === 'voice stop') endCapture(c, 'voice stop');
+}
+
+function serveMic(req, res) {
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*' });
+  res.flushHeaders();
+  // A capture a button press started and nobody has taken yet, or a new one.
+  let c = cap && !cap.claimed && (!cap.done || cap.bytes) ? cap : startCapture('page asked');
+  c.claimed = true;
+  clearTimeout(c.unclaimed);
+  for (const ch of c.chunks) res.write(ch);
+  c.chunks = [];
+  if (c.done) return res.end();
+  c.client = res;
+  req.on('close', () => { if (cap === c) endCapture(c, 'page closed'); });
+}
+
+// ---- the Apple TV --------------------------------------------------------------------------
+let atvPairing = null;
+async function atvPress(button, times) {
+  times = Math.max(1, Math.min(3, times || 1));
+  const a = JSON.parse(fs.readFileSync(ATV_FILE, 'utf8'));
+  try { await appletv.hid(a.device, a.creds, button, 0, times); }
+  catch (e) {
+    // Its address may have changed (DHCP): look again, by name, and retry once.
+    const found = (await appletv.discover(3000)).find((d) => d.name === a.device.name);
+    if (found && found.host !== a.device.host) {
+      a.device = found; fs.writeFileSync(ATV_FILE, JSON.stringify(a), { mode: 0o600 });
+      try { await appletv.hid(a.device, a.creds, button, 0, times); log('apple tv:', button, '(new address)'); return; } catch (e2) { e = e2; }
+    }
+    // Keys refused (the Apple TV was reset or forgot this TV): pair again, reading the code off the screen.
+    if (/refused|signature|pairing data|different Apple TV/i.test(e.message)) {
+      log('apple tv: keys refused (' + e.message + '); pairing again');
+      await autoRepair(found || a.device);
+      return atvPress(button, times);
+    }
+    throw e;
+  }
+  log('apple tv:', button + (times > 1 ? ' x' + times : ''));
+}
+
+async function toast(message) {
+  await luna('luna://com.webos.notification/createToast', { sourceId: 'com.webos.app.adoverlayex', message });
+}
+
+// Pairing without anyone typing: the Apple TV shows a code on HDMI 1; it is read off a screenshot.
+async function autoRepair(dev) {
+  await luna('luna://com.webos.applicationManager/launch', { id: 'com.webos.app.hdmi1' });
+  await new Promise((r) => setTimeout(r, 2000));
+  const p = await appletv.pairStart(dev);
+  try {
+    let pin = '';
+    for (let attempt = 0; attempt < 3 && !pin; attempt++) {
+      await new Promise((r) => setTimeout(r, 2500));
+      frontApp = 'com.webos.app.hdmi1';
+      const shot = await grabFrame();
+      if (!shot) continue;
+      const key = fs.readFileSync(KEY_FILE, 'utf8').trim();
+      const r = await fetch('https://api.x.ai/v1/chat/completions', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: VISION_MODEL, max_tokens: 10, messages: [{ role: 'user', content: [
+          { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + shot.image, detail: 'high' } },
+          { type: 'text', text: 'This Apple TV screen shows a 4-digit pairing code. Reply with only the four digits, or NONE if there is no code.' }
+        ] }] })
+      });
+      const d = await r.json().catch(() => ({}));
+      const m = /\b(\d{4})\b/.exec(((d.choices || [])[0] || {}).message ? d.choices[0].message.content : '');
+      if (m) pin = m[1];
+    }
+    if (!pin) {
+      p.cancel();
+      await toast('The Apple TV needs pairing again: open Grok on the launcher.');
+      throw new Error('could not read the pairing code off the screen');
+    }
+    const creds = await p.finish(pin);
+    fs.writeFileSync(ATV_FILE, JSON.stringify({ device: dev, creds }), { mode: 0o600 });
+    log('apple tv: paired again by itself');
+  } catch (e) { p.cancel(); throw e; }
+}
+
+// ---- the Home button on the Apple TV's input ---------------------------------------------------
+/*
+ * On HDMI 1, Home is the Apple TV's Home: one press, and the Apple TV goes to its Home screen (the
+ * TV stays on HDMI 1). Two presses within HOME_DOUBLE_MS: the TV's launcher, as usual. LG opens its
+ * Home (the launcher) on the first press regardless; the launcher asks /home/pending and stays
+ * blank while a single press is being decided, then the TV goes back to HDMI 1.
+ */
+const HOME_DOUBLE_MS = 350;
+let homePending = null;     // { at, timer }
+let lastDoubleAt = 0;
+// Presses are timed by the log's own timestamps: lines arrive in batches, so the time they are read
+// says nothing about how far apart the presses were.
+let lastKeyAt = 0;
+function homeEvent(line, kind) {
+  const m = /^(\d{4}-\d\d-\d\dT[\d:.]+Z)/.exec(line);
+  const t = m ? Date.parse(m[1]) : Date.now();
+  if (kind === 'key') { lastKeyAt = t; return onHomePress(t); }
+  // LG's key handler launching Home: a press only if no button press was logged just before it.
+  if (t - lastKeyAt > 500) onHomePress(t);
+}
+// True while tv/remote-grab.py handles Home itself (it holds the remote; its pid is in this file).
+function remoteGrabActive() {
+  try { process.kill(parseInt(fs.readFileSync('/var/lib/grokvoice/remote-grab.active', 'utf8'), 10), 0); return true; }
+  catch (e) { return false; }
+}
+function onHomePress(t) {
+  if (!fs.existsSync(ATV_FILE) || remoteGrabActive()) return;
+  const now = t || Date.now();
+  if (homePending && now - homePending.at < HOME_DOUBLE_MS) {   // a second press: the launcher it is
+    clearTimeout(homePending.timer);
+    homePending = null;
+    lastDoubleAt = now;
+    log('home: double press, launcher');
+    return;
+  }
+  if (frontBeforeHome() !== 'com.webos.app.hdmi1') return;
+  // Back to HDMI 1 only once it is clear there was just one press: switching at once arrived late
+  // (luna-send takes up to 0.7 s) and hid the launcher a quick second press had opened. Timed from
+  // the press's logged time, with LOG_SLACK_MS for the log reaching us.
+  const LOG_SLACK_MS = 120;
+  const wait = Math.max(60, now + HOME_DOUBLE_MS + LOG_SLACK_MS - Date.now());
+  homePending = { at: now, timer: setTimeout(async () => {
+    homePending = null;
+    // Back to HDMI 1, unless it never left (the Home press was held back from LG: tv/remote-grab.py).
+    if (frontApp !== 'com.webos.app.hdmi1') luna('luna://com.webos.applicationManager/launch', { id: 'com.webos.app.hdmi1' });
+    try { await atvPress('home'); } catch (e) { log('home: apple tv failed:', e.message); }
+  }, wait) };
+}
+
+// ---- the microphone button -----------------------------------------------------------------
+
+let lastPress = 0;
+
+// The overlay loaded hidden in the background, so a press shows it at once (as Glasshouse's bar is).
+let preloadTimer = null;
+function preload(ms) {
+  clearTimeout(preloadTimer);
+  preloadTimer = setTimeout(async () => {
+    const r = await luna('luna://com.webos.applicationManager/launch', { id: OVERLAY_APP, preload: 'full' });
+    log('overlay preload', r.returnValue === false ? 'refused: ' + r.errorText : 'ok');
+  }, ms);
+}
+
+async function onMicPress() {
+  const now = Date.now();
+  if (now - lastPress < 600) return;
+  lastPress = now;
+  startCapture('button');
+  if (!frozen) freezeFrames();
+  const r = await luna('luna://com.webos.applicationManager/launch', { id: OVERLAY_APP });
+  log('mic button: overlay', r.returnValue === false ? 'failed: ' + r.errorText : 'opened');
+}
+
+function followSyslog() {
+  const t = spawn('tail', ['-F', '-n', '0', SYSLOG]);
+  let buf = '';
+  t.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_VOICE"') >= 0) onMicPress();
+      if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_HOME"') >= 0) homeEvent(line, 'key');
+      // Not every press is logged as a button: LG's key handler launching Home is a press too.
+      if (line.indexOf('NL_APP_LAUNCH_BEGIN') >= 0 && line.indexOf('"com.webos.app.home"') >= 0 &&
+          line.indexOf('starfish.keyfilters') >= 0) homeEvent(line, 'launch');
+      // The overlay went away (however it closed): the sound comes back, the frames roll again.
+      if (line.indexOf('NL_VSC') >= 0 && line.indexOf('"' + OVERLAY_APP + '"') >= 0 && line.indexOf('"visible":false') >= 0) {
+        duck(false); unfreezeFrames();
+      }
+    }
+  });
+  t.on('exit', () => { log('syslog follower ended; restarting'); setTimeout(followSyslog, 2000); });
+}
+
+// ---- http ----------------------------------------------------------------------------------
+
+http.createServer(async (req, res) => {
+  const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, POST',
+                 'Access-Control-Allow-Private-Network': 'true', 'Cache-Control': 'no-store' };
+  const url = req.url.split('?')[0];
+  try {
+    if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+    if (url === '/health') { res.writeHead(200, cors); return res.end('ok'); }
+    if (url === '/token') {
+      const t = await token();
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
+      return res.end(t);
+    }
+    if (url === '/mic' && req.method === 'GET') return serveMic(req, res);
+    if (url === '/screen/describe') {
+      const q = new URL(req.url, 'http://x').searchParams.get('q') || '';
+      let text;
+      try { text = await screenDescription(q); }
+      catch (e) { log('describe failed:', e.message); throw e; }
+      log('described', frozen.frames.length, 'frames', (q ? '(q: ' + q + ') ' : '') + JSON.stringify(text.slice(0, 160)));
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
+      return res.end(JSON.stringify({ text, frames: frozen.frames.length }));
+    }
+    if (url.startsWith('/settings')) {
+      const json = (o) => { res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors)); res.end(JSON.stringify(o)); };
+      const readBody = async () => { let b = ''; for await (const c of req) b += c; return JSON.parse(b || '{}'); };
+      try {
+        if (url === '/settings' && req.method === 'GET') return json(Object.assign(settings(), { account: await accountInfo(), front: frontApp }));
+        if (url === '/settings' && req.method === 'POST') return json(saveSettings(await readBody()));
+        if (url === '/settings/key' && req.method === 'POST') return json(await setKey((await readBody()).key));
+        if (url === '/settings/voices') return json(await voices());
+        if (url === '/settings/pair') return json(await startPairing());
+        if (url === '/settings/preview') {
+          const v = new URL(req.url, 'http://x').searchParams.get('voice') || '';
+          const buf = await preview(v);
+          res.writeHead(200, Object.assign({ 'Content-Type': 'audio/mpeg' }, cors));
+          return res.end(buf);
+        }
+      } catch (e) { return json({ error: e.message }); }
+    }
+    // The TV's inputs with the names set for them (for the launcher's tiles).
+    if (url === '/inputs') {
+      const r = await luna('luna://com.webos.service.eim/getAllInputStatus', {});
+      const list = (r.devices || []).map((d) => ({ appId: d.appId, label: d.label, connected: !!d.connected, port: d.port, icon: d.icon }));
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
+      return res.end(JSON.stringify(list));
+    }
+    // Conversations, kept on the TV for the Grok app: the newest MAX_HISTORY.
+    if (url === '/history') {
+      const HFILE = '/var/lib/grokvoice/history.json', MAX_HISTORY = 100;
+      let all = [];
+      try { all = JSON.parse(fs.readFileSync(HFILE, 'utf8')); } catch (e) {}
+      if (req.method === 'POST') {
+        let body = '';
+        for await (const c of req) body += c;
+        const conv = JSON.parse(body || '{}');
+        if (conv.id && Array.isArray(conv.turns) && conv.turns.length) {
+          all = all.filter((x) => x.id !== conv.id);
+          all.unshift({ id: conv.id, at: Date.now(), turns: conv.turns.slice(-60) });
+          fs.writeFileSync(HFILE, JSON.stringify(all.slice(0, MAX_HISTORY)));
+        }
+        res.writeHead(200, cors); return res.end('ok');
+      }
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
+      return res.end(JSON.stringify(all));
+    }
+    // ---- the Apple TV, over the network (Companion protocol: appletv.js) ----
+    if (url.startsWith('/atv')) {
+      const json = (o) => { res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors)); res.end(JSON.stringify(o)); };
+      const q = new URL(req.url, 'http://x').searchParams;
+      try {
+        if (url === '/atv/discover') return json(await appletv.discover(4000));
+        if (url === '/atv/pair/start') {
+          const devs = await appletv.discover(4000);
+          const dev = devs.find((d) => !q.get('name') || d.name === q.get('name')) || devs[0];
+          if (!dev) throw new Error('no Apple TV found on the network');
+          if (atvPairing) atvPairing.p.cancel();
+          atvPairing = { dev, p: await appletv.pairStart(dev) };
+          return json({ pairing: dev.name, note: 'enter the code shown on the Apple TV' });
+        }
+        if (url === '/atv/pair/finish') {
+          if (!atvPairing) throw new Error('start pairing first');
+          const creds = await atvPairing.p.finish(q.get('pin'));
+          fs.writeFileSync(ATV_FILE, JSON.stringify({ device: atvPairing.dev, creds }), { mode: 0o600 });
+          const name = atvPairing.dev.name; atvPairing = null;
+          return json({ paired: name });
+        }
+        if (url === '/atv/press') { await atvPress(q.get('button') || 'home', parseInt(q.get('times') || '1', 10)); return json({ ok: true }); }
+        if (url === '/atv') { let a = null; try { a = JSON.parse(fs.readFileSync(ATV_FILE, 'utf8')); } catch (e) {} return json(a ? { paired: a.device.name, host: a.device.host } : { paired: false }); }
+      } catch (e) { log('atv:', e.message); return json({ error: e.message }); }
+    }
+    if (url === '/home/pending') {
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
+      const lastFrame = frames.length ? frames[frames.length - 1] : null;
+      return res.end(JSON.stringify({ pending: !!homePending, double: Date.now() - lastDoubleAt < 2000, grab: remoteGrabActive(),
+                                      front: frontApp, before: frontBeforeHome(),
+                                      frame: lastFrame && lastFrame.app === frontApp ? lastFrame.at : 0 }));
+    }
+    // The newest frame of the picture (for the launcher's freeze frame while a Home press is decided).
+    if (url === '/screen/latest') {
+      const f = frames.length ? frames[frames.length - 1] : null;
+      if (!f) { res.writeHead(404, cors); return res.end(); }
+      res.writeHead(200, Object.assign({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' }, cors));
+      return res.end(Buffer.from(f.image, 'base64'));
+    }
+    // An input's icon as the TV has it: a device's own brand logo at full size where LG has one,
+    // otherwise LG's icon for the kind of input, at the largest size there is.
+    if (url === '/inputs/icon') {
+      const app = new URL(req.url, 'http://x').searchParams.get('app') || '';
+      const r = await luna('luna://com.webos.service.eim/getAllInputStatus', {});
+      const d = (r.devices || []).find((x) => x.appId === app);
+      if (!d || !d.icon) { res.writeHead(404, cors); return res.end(); }
+      const tries = [];
+      if (/brandlogo/.test(d.iconPrefix || '')) {
+        try {
+          const b = JSON.parse(fs.readFileSync('/mnt/lg/cmn_data/iconnectivity/brandlogo/device_brandlogo.txt', 'utf8'));
+          for (const e of b.brandLogoList || []) {
+            if ((e.imagePath || []).some((x) => x.endsWith('/' + d.icon))) tries.push(...e.imagePath.slice().reverse());
+          }
+        } catch (e) {}
+      } else {
+        for (const size of ['2k', 'medium']) tries.push('/usr/palm/plugins/inputapps/assets/' + size + '/' + d.icon);
+      }
+      tries.push((d.iconPrefix || '') + d.icon);
+      const file = tries.find((f) => { try { return fs.statSync(f).isFile(); } catch (e) { return false; } });
+      if (!file) { res.writeHead(404, cors); return res.end(); }
+      res.writeHead(200, Object.assign({ 'Content-Type': 'image/png', 'Cache-Control': 'max-age=60' }, cors));
+      return res.end(fs.readFileSync(file));
+    }
+    if (url === '/tool' && req.method === 'POST') {
+      let body = '';
+      for await (const c of req) body += c;
+      const { name, args } = JSON.parse(body || '{}');
+      let out;
+      try { out = await runTool(name, args); } catch (e) { out = { error: e.message }; }
+      log('tool', name, JSON.stringify(args || {}), '->', JSON.stringify(out).slice(0, 160));
+      res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors));
+      return res.end(JSON.stringify(out));
+    }
+    if (url === '/duck') {
+      const on = new URL(req.url, 'http://x').searchParams.get('on') !== '0';
+      await duck(on);
+      res.writeHead(200, cors); return res.end('ok');
+    }
+    // Only the capture the page holds: not one a new button press has just started.
+    // The overlay closed: sound back up, the frames roll again, and it loads hidden for next time.
+    if (url === '/preload') { duck(false); unfreezeFrames(); preload(1500); res.writeHead(200, cors); return res.end('ok'); }
+    if (url === '/mic/stop') { if (cap && cap.claimed) endCapture(cap, 'asked'); res.writeHead(200, cors); return res.end('ok'); }
+    res.writeHead(404, cors); res.end('not found');
+  } catch (e) {
+    log('error', url, e.message);
+    if (!res.headersSent) res.writeHead(500, Object.assign({ 'Content-Type': 'text/plain' }, cors));
+    res.end(e.message);
+  }
+}).listen(PORT, '127.0.0.1', () => log('grokvoice listening on 127.0.0.1:' + PORT));
+
+followSyslog();
+followFront();
+checkPower();
+rollFrames();
+preload(20000);   // after a boot, once the TV has settled
+
+// Never die on one bad request: log it and carry on.
+process.on('uncaughtException', (e) => log('uncaught', (e && e.stack) || e));
+process.on('unhandledRejection', (e) => log('unhandled', (e && e.stack) || e));
+process.on('SIGTERM', () => { endCapture(cap, 'exit'); process.exit(0); });

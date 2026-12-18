@@ -1,0 +1,10 @@
+build/
+# Your xAI API key: never commit it.
+.xai-key
+# Specific to each TV: generate them on yours (see "The launcher" in the README).
+launcher/apps.js
+launcher/icons/*
+!launcher/icons/com.local.grok.settings.png
+# Your own wallpaper.
+launcher/background.jpg
+.DS_Store

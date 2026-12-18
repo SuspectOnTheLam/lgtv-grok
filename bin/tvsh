@@ -1,0 +1,10 @@
+#!/bin/bash
+# Run shell commands on the TV as root, over the Homebrew Channel telnet shell (port 23).
+#   bin/tvsh 'id; ls /media/developer/apps/usr/palm/applications'
+#   bin/tvsh 'long command' 15        # wait 15 s for output before closing (default 4)
+# For an interactive shell instead: telnet $TV_HOST
+TV_HOST="${TV_HOST:?set TV_HOST to the IP address of your TV, e.g. export TV_HOST=192.168.1.50}"
+[ -n "$1" ] || { echo "usage: $0 'commands' [seconds]" >&2; exit 1; }
+# Telnet sends some negotiation bytes and echoes the command: strip non-printables.
+{ sleep 1; printf '%s\n' "$1"; sleep "${2:-4}"; printf 'exit\n'; } \
+  | nc -w 30 "$TV_HOST" 23 | LC_ALL=C tr -cd '\11\12\15\40-\176'

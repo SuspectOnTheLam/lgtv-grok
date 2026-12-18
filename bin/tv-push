@@ -1,0 +1,15 @@
+#!/bin/bash
+# Copy a file from this Mac to the TV. The TV has wget/curl but no server, so the Mac serves
+# the file for a moment and the TV downloads it.
+#   bin/tv-push launcher.ipk /tmp/tvhome.ipk
+set -euo pipefail
+TV_HOST="${TV_HOST:?set TV_HOST to the IP address of your TV, e.g. export TV_HOST=192.168.1.50}"
+SRC="${1:?usage: $0 local-file tv-path}"; DEST="${2:?usage: $0 local-file tv-path}"
+MAC_IP="${MAC_IP:-$(ipconfig getifaddr en0 || ipconfig getifaddr en1)}"
+PORT=8765
+DIR=$(cd "$(dirname "$SRC")" && pwd); NAME=$(basename "$SRC")
+python3 -m http.server "$PORT" --directory "$DIR" >/dev/null 2>&1 &
+SERVER=$!
+trap 'kill $SERVER 2>/dev/null' EXIT
+sleep 1
+"$(dirname "$0")/tvsh" "wget -q -O '$DEST' 'http://$MAC_IP:$PORT/$NAME' && ls -la '$DEST'" 6 | grep -a -- "$DEST" | tail -1

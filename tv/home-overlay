@@ -1,0 +1,55 @@
+#!/bin/sh
+# Make Glasshouse's Home (the app the Home key opens, com.webos.app.home, which Glasshouse mounts
+# from /var/lib/tvweb/home-takeover over LG's) open as a transparent overlay, so a Home press over
+# HDMI doesn't blank the picture. Experimental.
+#   home-overlay apply     overlay on
+#   home-overlay undo      back to Glasshouse's own appinfo.json
+#   home-overlay status
+# sam reads an appinfo.json only when it scans; blockSystemApp then releaseBlockSystemApp makes it
+# reread one app (as Glasshouse's lib/samrescan.js does on webOS 10 and 11).
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin:$PATH"
+STAGE=/var/lib/tvweb/home-takeover/appinfo.json
+SAVED=/var/lib/grokvoice/home-appinfo.glasshouse.json
+FLAG=/var/lib/grokvoice/home-overlay
+APP=com.webos.app.home
+
+reread() {
+  luna-send -n 1 -w 4000 luna://com.webos.applicationManager/blockSystemApp "{\"id\":\"$APP\",\"forceBlockSystemApp\":false}" | grep -q '"returnValue": *true' \
+    || echo "block refused"
+  for i in 1 2 3; do
+    luna-send -n 1 -w 4000 luna://com.webos.applicationManager/releaseBlockSystemApp "{\"id\":\"$APP\"}" | grep -q '"returnValue": *true' && return 0
+    sleep 1
+  done
+  echo "RELEASE FAILED: run again: luna-send -n 1 luna://com.webos.applicationManager/releaseBlockSystemApp '{\"id\":\"$APP\"}'"
+  return 1
+}
+
+case "$1" in
+  apply)
+    grep -q '"defaultWindowType"' "$STAGE" || cp "$STAGE" "$SAVED"
+    /usr/bin/node -e '
+      const fs = require("fs"), f = process.argv[1];
+      const a = JSON.parse(fs.readFileSync(f, "utf8"));
+      a.defaultWindowType = "overlay"; a.transparent = true; delete a.bgColor;
+      fs.writeFileSync(f, JSON.stringify(a, null, 2) + "\n");' "$STAGE"
+    touch "$FLAG"
+    reread && echo "applied"
+    ;;
+  undo)
+    rm -f "$FLAG"
+    if [ -f "$SAVED" ]; then cp "$SAVED" "$STAGE"; else
+      /usr/bin/node -e '
+        const fs = require("fs"), f = process.argv[1];
+        const a = JSON.parse(fs.readFileSync(f, "utf8"));
+        delete a.defaultWindowType; delete a.transparent; a.bgColor = "#000000";
+        fs.writeFileSync(f, JSON.stringify(a, null, 2) + "\n");' "$STAGE"
+    fi
+    reread && echo "undone"
+    ;;
+  status)
+    [ -f "$FLAG" ] && echo "overlay: on" || echo "overlay: off"
+    grep -E '"(defaultWindowType|transparent|bgColor)"' "$STAGE"
+    luna-send -n 1 luna://com.webos.applicationManager/getAppInfo "{\"id\":\"$APP\"}" | grep -o -E '"(defaultWindowType|transparent|windowType)":[^,]*'
+    ;;
+  *) echo "usage: $0 apply|undo|status"; exit 1 ;;
+esac

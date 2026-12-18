@@ -1,0 +1,38 @@
+#!/bin/bash
+# Deploy the Grok overlay (grok/app) and its helper (grok/server.js, grok/61-grokvoice) to the TV.
+# The overlay's files go into /var/lib/grokvoice/overlay, which the boot hook bind-mounts over LG's
+# com.webos.app.adoverlayex (keeping that app's own appinfo.json and icon). Files are updated in
+# place: replacing the folder would leave the mount on the old one.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BIN=bin
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+tar czf "$TMP/grok-app.tgz" -C grok/app --exclude appinfo.json --exclude icon.png --exclude largeIcon.png .
+"$BIN/tv-push" "$TMP/grok-app.tgz" /tmp/grok-app.tgz >/dev/null
+"$BIN/tv-push" grok/server.js /var/lib/grokvoice/server.js >/dev/null
+"$BIN/tv-push" grok/appletv.js /var/lib/grokvoice/appletv.js >/dev/null
+"$BIN/tv-push" grok/61-grokvoice /var/lib/webosbrew/init.d/61-grokvoice >/dev/null
+"$BIN/tvsh" '
+D=/var/lib/grokvoice/overlay; A=/usr/palm/applications/com.webos.app.adoverlayex
+mkdir -p $D
+tar xzf /tmp/grok-app.tgz -C $D && rm -f /tmp/grok-app.tgz
+mount | grep -q " $A " || { cp $A/appinfo.json $A/icon.png $D/ 2>/dev/null; true; }
+chmod +x /var/lib/webosbrew/init.d/61-grokvoice
+/var/lib/webosbrew/init.d/61-grokvoice
+sleep 3
+mount | grep -q " $A " && echo "overlay mounted" || echo "overlay NOT mounted"
+# The overlay is kept loaded in the background: close that copy so the new files are used.
+luna-send -n 1 luna://com.webos.applicationManager/closeByAppId "{\"id\":\"com.webos.app.adoverlayex\"}" >/dev/null 2>&1
+sleep 1
+curl -s -m 3 -X POST http://127.0.0.1:8791/preload >/dev/null && echo "overlay reloaded"
+curl -s -m 3 http://127.0.0.1:8791/health && echo " helper up"
+' 16 | grep -a -E "overlay|helper"
+
+# The Grok Settings app, installed as a normal app (its tile is on the launcher).
+rm -rf build/grok-settings && mkdir -p build/grok-settings
+npx -y -p @webos-tools/cli ares-package grok/settings-app -o build/grok-settings >/dev/null
+SIPK=$(ls build/grok-settings/*.ipk)
+"$BIN/tv-push" "$SIPK" /tmp/grok-settings.ipk >/dev/null
+"$BIN/tvsh" "luna-send-pub -i luna://com.webos.appInstallService/dev/install '{\"id\":\"com.local.grok.settings\",\"ipkUrl\":\"/tmp/grok-settings.ipk\",\"subscribe\":true}' > /tmp/inst.log & sleep 10; kill \$! 2>/dev/null; grep -o '\"state\":\"[^\"]*\"' /tmp/inst.log | tail -1" 14 | grep -a '"state"' | sed 's/^/settings app: /'
+echo "Done. Press the mic button to try it."

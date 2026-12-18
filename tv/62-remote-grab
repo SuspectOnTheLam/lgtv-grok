@@ -1,0 +1,28 @@
+#!/bin/sh
+# webosbrew boot hook: Home on the Apple TV's input without leaving it (tv/remote-grab.py holds the
+# remote's Home back from LG on HDMI 1; one press is the Apple TV's Home, two are the launcher).
+# The compositor (surface-manager) only takes input devices when it starts, so it is restarted
+# once, after the remote's pass-through copy exists, and whatever was in front is brought back.
+# Off: touch /var/lib/grokvoice/remote-grab-off. Uninstall: remove this file.
+# Log: /var/lib/grokvoice/remote-grab.log
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin:$PATH"
+DIR=/var/lib/grokvoice
+LOG=$DIR/remote-grab.log
+[ -f "$DIR/remote-grab-off" ] && exit 0
+[ -f "$DIR/remote-grab.py" ] || exit 0
+(
+  # Wait for the grokvoice helper (it decides what Home does) and for the remote's device.
+  n=0; while [ $n -lt 90 ] && ! curl -s -m 2 http://127.0.0.1:8791/health >/dev/null; do sleep 2; n=$((n+2)); done
+  for p in $(ps -ef | grep "[r]emote-grab.py" | awk '{print $2}'); do kill "$p"; done
+  front=$(luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}' | sed -n 's/.*"appId": *"\([^"]*\)".*/\1/p')
+  echo "$(date '+%F %T') starting (front: ${front:-none})"
+  setsid python3 "$DIR/remote-grab.py" >> "$LOG" 2>&1 < /dev/null &
+  sleep 2
+  systemctl restart surface-manager-daemon.service
+  sleep 3
+  [ -n "$front" ] && luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$front\"}" >/dev/null
+  sleep 2
+  [ -n "$front" ] && luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$front\"}" >/dev/null
+  echo "$(date '+%F %T') compositor restarted, picture back"
+) >> "$LOG" 2>&1 < /dev/null &
+exit 0

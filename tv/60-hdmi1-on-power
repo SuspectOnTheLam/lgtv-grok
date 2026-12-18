@@ -1,0 +1,116 @@
+#!/bin/sh
+# webosbrew boot hook: open HDMI 1 (Apple TV) whenever the TV is turned on.
+# Install as /var/lib/webosbrew/init.d/60-hdmi1-on-power (chmod +x; no dot in the name, or
+# run-parts skips it). Remove that file to uninstall. Log: /var/lib/webosbrew/hdmi1-on-power.log
+#
+# - Going into standby: the last input is set to HDMI 1. About 3 s into standby, LG's boot
+#   manager (bootd) preloads the "Last Input App", which it puts in front at power-on. It takes it
+#   from the settings service: category "general", key physicalLastInputApp (and
+#   physicalLastInputType). LG's input manager (setLastInput) only changes lastInputApp, so the
+#   settings are written directly too, at 0, 1 and 2 s (and 5 s). Without this the TV showed Live
+#   TV (LG Channels) for a moment at every power-on.
+# - Wake from standby (Quick Start+ / Active Standby): if anything but HDMI 1 came up, open HDMI 1.
+#   Screen Off -> Active (screen turned back on) and the screen saver are not power-ons.
+# - Cold boot: once this runs (~30 s in), HDMI 1 opens if the TV is on Live TV, LG Channels or
+#   LG's Home, i.e. nothing the owner chose yet.
+# LG's Home Auto Launch stays off, so Glasshouse doesn't open Home over it at power-on.
+
+APP=com.webos.app.hdmi1
+LOG=/var/lib/webosbrew/hdmi1-on-power.log
+PIDF=/tmp/hdmi1-on-power.pid
+SUB='{"subscribe":true,"hdmi1OnPower":true}'   # marks our luna-send, to find it again
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin:$PATH"
+
+# Running again (reinstall, or by hand): stop the previous watcher first.
+# (ps -ef: plain ps cuts its lines at 80 columns without a terminal and hides the marker.)
+[ -f "$PIDF" ] && kill "$(cat "$PIDF")" 2>/dev/null
+for p in $(ps -ef | grep -E 'hdmi1OnPower|60-hdmi1-on-power' | grep -v grep | awk '{print $2}'); do
+  [ "$p" = "$$" ] || kill "$p" 2>/dev/null
+done
+
+[ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 32768 ] && mv -f "$LOG" "$LOG.old"
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+front() {
+  luna-send -n 1 luna://com.webos.applicationManager/getForegroundAppInfo '{}' 2>/dev/null |
+    sed -n 's/.*"appId": *"\([^"]*\)".*/\1/p'
+}
+
+open_hdmi1() {
+  was=$(front)
+  if luna-send -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$APP\"}" 2>/dev/null | grep -q '"returnValue": *true'; then
+    log "$1: opened $APP (was ${was:-nothing})"
+  else
+    log "$1: could not open $APP (was ${was:-nothing})"
+  fi
+}
+
+write_last_input() {
+  luna-send -n 1 luna://com.webos.settingsservice/setSystemSettings \
+    "{\"category\":\"general\",\"settings\":{\"lastInputApp\":\"$APP\",\"lastInputAppType\":\"HDMI_1\",\"physicalLastInputApp\":\"$APP\",\"physicalLastInputType\":\"HDMI_1\"}}" >/dev/null 2>&1
+}
+
+set_last_input() {
+  # The input manager first (its own copy), then the settings bootd reads.
+  luna-send -n 1 luna://com.webos.service.eim/setLastInput "{\"type\":\"HDMI_1\",\"appId\":\"$APP\"}" >/dev/null 2>&1
+  write_last_input
+  if luna-send -n 1 luna://com.webos.settingsservice/getSystemSettings '{"category":"general","keys":["physicalLastInputApp"]}' 2>/dev/null | grep -q "\"physicalLastInputApp\": *\"$APP\""; then
+    log "$1: last input set to HDMI 1"
+  else
+    log "$1: could not set the last input"
+  fi
+}
+
+wake_check() {
+  sleep 2
+  f=$(front)
+  if [ "$f" = "$APP" ]; then log "wake: already on $APP"; else open_hdmi1 wake; fi
+}
+
+boot_check() {
+  n=0
+  while [ "$n" -lt 60 ] && [ -z "$(front)" ]; do sleep 1; n=$((n + 1)); done
+  f=$(front)
+  case "$f" in
+    ''|com.webos.app.livetv|com.webos.app.lgchannels|com.webos.app.home) open_hdmi1 boot ;;
+    *) log "boot: left $f in front" ;;
+  esac
+}
+
+watch_power() {
+  first=1; off=0
+  luna-send -i luna://com.webos.service.tvpower/power/getPowerState "$SUB" 2>/dev/null |
+  while read -r line; do
+    st=$(echo "$line" | sed -n 's/.*"state" *: *"\([^"]*\)".*/\1/p')
+    [ -n "$st" ] || continue
+    case "$st" in
+      Active|On)
+        if [ "$first" = 1 ]; then
+          boot_check &
+        elif [ "$off" = 1 ]; then
+          wake_check &
+        fi
+        off=0 ;;
+      "Screen Off"|"Screen Saver"|Prepared) ;;   # the system is on: not a power-off
+      *)                                          # Active Standby, Suspend, Always Ready, Off...
+        if [ "$off" = 0 ] && [ "$first" = 0 ]; then
+          (set_last_input standby; sleep 1; write_last_input; sleep 1; write_last_input
+           sleep 3; set_last_input standby+5s) &
+        fi
+        off=1 ;;
+    esac
+    first=0
+  done
+}
+
+(
+  log "started"
+  set_last_input start
+  while true; do
+    watch_power
+    log "power watch ended; restarting in 5 s"
+    sleep 5
+  done
+) >/dev/null 2>&1 &
+echo $! > "$PIDF"
+exit 0

@@ -1,0 +1,15 @@
+{
+  "id": "com.local.grok.settings",
+  "version": "1.1.1",
+  "vendor": "local",
+  "type": "web",
+  "main": "index.html",
+  "title": "Grok",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#000000",
+  "iconColor": "#000000",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true,
+  "spinnerOnLaunch": false
+}

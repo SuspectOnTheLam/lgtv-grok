@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Send an HDMI-CEC remote button press to a device through /dev/cec0 (Linux CEC API).
+
+  cec-key <key> [dest] [hold-seconds]   key: home|root|top|contents|exit|select|up|down|left|right|play|pause
+                                 or a hex UI command code (e.g. 0x09); dest: logical address, default 4
+                                 (Playback Device 1: the Apple TV on HDMI 1 here)
+Sends <User Control Pressed> (0x44) then <User Control Released> (0x45), from the TV (0).
+"""
+import fcntl, os, struct, sys, time
+
+DEV = '/dev/cec0'
+# struct cec_msg: u64 tx_ts, u64 rx_ts, u32 len, u32 timeout, u32 sequence, u32 flags, u8 msg[16],
+# u8 reply, rx_status, tx_status, tx_arb_lost_cnt, tx_nack_cnt, tx_low_drive_cnt, tx_error_cnt (+1 pad)
+FMT = '=QQIIII16sBBBBBBBx'
+SIZE = struct.calcsize(FMT)                      # 56
+CEC_TRANSMIT = (3 << 30) | (SIZE << 16) | (ord('a') << 8) | 5
+TX_OK = 0x01
+
+KEYS = {'select': 0x00, 'up': 0x01, 'down': 0x02, 'left': 0x03, 'right': 0x04,
+        'root': 0x09, 'home': 0x09, 'setup': 0x0A, 'contents': 0x0B, 'exit': 0x0D,
+        'top': 0x10, 'play': 0x44, 'pause': 0x46}
+
+
+def transmit_once(fd, data):
+    buf = bytearray(struct.pack(FMT, 0, 0, len(data), 1000, 0, 0, bytes(data).ljust(16, b'\0'),
+                                0, 0, 0, 0, 0, 0, 0))
+    fcntl.ioctl(fd, CEC_TRANSMIT, buf)
+    return struct.unpack(FMT, bytes(buf))[9]      # tx_status (8 is rx_status)
+
+
+def transmit(fd, data, tries=6):
+    # Arbitration is lost when LG's own CEC traffic is on the line at the same moment: try again.
+    st = 0
+    for i in range(tries):
+        st = transmit_once(fd, data)
+        if st & TX_OK:
+            return st
+        time.sleep(0.04 * (i + 1))
+    return st
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    k = sys.argv[1].lower()
+    code = KEYS[k] if k in KEYS else int(k, 16)
+    dest = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    header = (0 << 4) | dest
+    hold = float(sys.argv[3]) if len(sys.argv) > 3 else 0
+    fd = os.open(DEV, os.O_RDWR)
+    try:
+        s1 = transmit(fd, [header, 0x44, code])
+        # Held: <User Control Pressed> again every ~0.4 s (as a remote repeats), then released.
+        t0 = time.time()
+        while time.time() - t0 < hold:
+            time.sleep(float(os.environ.get('CEC_REPEAT', '0.4')))
+            transmit(fd, [header, 0x44, code])
+        if hold: time.sleep(0.1)        # a tap is released at once: Apple TV reads a gap as a hold
+        s2 = transmit(fd, [header, 0x45])
+    finally:
+        os.close(fd)
+    ok = bool(s1 & TX_OK) and bool(s2 & TX_OK)
+    print('sent 0x%02x to %d: %s (tx_status %#x, %#x)' % (code, dest, 'ok' if ok else 'not acknowledged', s1, s2))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()

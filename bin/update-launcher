@@ -1,0 +1,26 @@
+#!/bin/bash
+# Package launcher/ (the vibehack launcher as deployed), install it on the TV as an app,
+# and upload it to Glasshouse as its Home page. Bumps the patch version each run.
+#   bin/update-launcher
+set -euo pipefail
+cd "$(dirname "$0")/.."
+BIN=bin
+APP_ID=com.gathin.tvhome
+
+# Bump x.y.z -> x.y.(z+1): the TV's installer wants a new version.
+v=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' launcher/appinfo.json)
+nv="${v%.*}.$(( ${v##*.} + 1 ))"
+sed -i '' "s/\"version\": *\"$v\"/\"version\": \"$nv\"/" launcher/appinfo.json
+echo "version $v -> $nv"
+
+rm -rf build && mkdir build
+npx -y -p @webos-tools/cli ares-package launcher -o build >/dev/null
+IPK="build/${APP_ID}_${nv}_all.ipk"
+"$BIN/tv-push" "$IPK" /tmp/tvhome.ipk
+
+# Install as a normal app (the standalone launcher, and the source of its icon in the app list).
+"$BIN/tvsh" "luna-send-pub -i luna://com.webos.appInstallService/dev/install '{\"id\":\"$APP_ID\",\"ipkUrl\":\"/tmp/tvhome.ipk\",\"subscribe\":true}' > /tmp/inst.log & sleep 12; kill \$! 2>/dev/null; grep -o '\"state\":\"[^\"]*\"' /tmp/inst.log | tail -1" 16 | grep -a '"state"'
+
+# Replace Glasshouse's custom Home launcher with it (stays chosen if it already is).
+"$BIN/tvsh" "curl -s -X POST -H 'Content-Type: application/octet-stream' --data-binary @/tmp/tvhome.ipk 'http://127.0.0.1:8080/api/home/launcher/upload?name=tvhome.ipk' | grep -o '\"chosen\":\"[^\"]*\"' | head -1" 8 | grep -a chosen
+echo "Done. Press Home on the TV if the old version is still showing."
