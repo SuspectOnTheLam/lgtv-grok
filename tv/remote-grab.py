@@ -63,8 +63,32 @@ def make_clone(src):
     return ui, bytes(name).split(b'\0')[0].decode(errors='replace')
 
 
+EMIT_LOCK = threading.Lock()
 def emit(ui, typ, code, val):
-    os.write(ui, struct.pack(FMT, 0, 0, typ, code, val))
+    with EMIT_LOCK:
+        os.write(ui, struct.pack(FMT, 0, 0, typ, code, val))
+
+
+# Key presses asked for by the grokvoice helper (one key code per line), sent as if from the remote:
+# LG does as its own button says (power off, for one, which the luna service refuses to do).
+KEYS_FIFO = '/var/lib/grokvoice/remote-grab.keys'
+ALLOWED_KEYS = {116}     # KEY_POWER
+def serve_keys(ui):
+    try: os.unlink(KEYS_FIFO)
+    except OSError: pass
+    os.mkfifo(KEYS_FIFO, 0o600)
+    while True:
+        with open(KEYS_FIFO) as f:
+            for line in f:
+                try: code = int(line.strip())
+                except ValueError: continue
+                if code not in ALLOWED_KEYS: continue
+                print('key from helper:', code, flush=True)
+                with EMIT_LOCK:
+                    for v in (1, 0):
+                        os.write(ui, struct.pack(FMT, 0, 0, EV_KEY, code, v))
+                        os.write(ui, struct.pack(FMT, 0, 0, EV_SYN, 0, 0))
+                        time.sleep(0.08)
 
 
 def tap_home(ui):
@@ -134,6 +158,7 @@ def main():
     dropped = {}
     open(ACTIVE, 'w').write(str(os.getpid()))
     threading.Thread(target=watch_front, daemon=True).start()
+    threading.Thread(target=serve_keys, args=(ui,), daemon=True).start()
     end = time.time() + run_for if run_for else None
     try:
         while end is None or time.time() < end:

@@ -592,8 +592,15 @@ async function runTool(name, a) {
       if (a.action === 'screen_off') r = await luna('luna://com.webos.service.tvpower/power/turnOffScreen', {});
       else if (a.action === 'off') {
         // This firmware has powerOff (no turnOff). Off a moment after the reply, so Grok can answer.
-        setTimeout(() => luna('luna://com.webos.service.tvpower/power/powerOff', { reason: 'remoteKey' })
-          .then((x) => log('power off:', JSON.stringify(x))), 1500);
+        // The luna service refuses (returnValue false). The remote's own power button works: pressed
+        // through tv/remote-grab.py's copy of the remote when it runs, else luna as a last try.
+        setTimeout(() => {
+          if (remoteGrabActive()) {
+            try { fs.writeFileSync('/var/lib/grokvoice/remote-grab.keys', '116\n'); log('power off: power key'); return; }
+            catch (e) { log('power off: key failed', e.message); }
+          }
+          luna('luna://com.webos.service.tvpower/power/powerOff', { reason: 'remoteKey' }).then((x) => log('power off:', JSON.stringify(x)));
+        }, 1500);
         return { ok: true, note: 'turning off in a moment' };
       } else throw new Error('action must be screen_off or off');
       if (!r || r.returnValue === false) throw new Error((r && r.errorText) || 'the TV refused');
