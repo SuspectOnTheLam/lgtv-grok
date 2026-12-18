@@ -76,7 +76,7 @@ async function token() {
  */
 const SHOT = '/tmp/grok-frame.jpg';
 const VISION_MODEL = 'grok-4.20-0309-non-reasoning';
-let FRAME_EVERY_MS = 1000; const KEEP_FRAMES = 12, SEND_FRAMES = 8, MAX_FRAME_AGE_MS = 30000;
+let FRAME_EVERY_MS = 2000;   // every 2 s: ~6% of a core less than every second (tv/bench.js) const KEEP_FRAMES = 12, SEND_FRAMES = 8, MAX_FRAME_AGE_MS = 30000;
 const APP_NAMES = { 'com.webos.app.hdmi1': 'HDMI 1, the Apple TV', 'com.webos.app.hdmi2': 'HDMI 2, the Sonos sound bar',
   'com.webos.app.hdmi3': 'HDMI 3', 'com.webos.app.hdmi4': 'HDMI 4, the PS5', 'com.webos.app.home': 'the home screen',
   'youtube.leanback.v4': 'YouTube', 'com.webos.app.livetv': 'Live TV' };
@@ -270,7 +270,7 @@ const SETTINGS_FILE = '/var/lib/grokvoice/settings.json';
 const PREVIEW_DIR = '/var/lib/grokvoice/previews';
 const PHONE_PORT = 8793;
 const DEFAULTS = { voice: 'eve', style: 'orb', textSize: 'medium', duck: 8, closeAfter: 5, screen: true, voiceLevel: 1,
-                   appProfile: 'Wilson' };   // picked for Grok on an app's "Who's watching?" screen
+                   appProfile: 'Wilson', atvUser: 'Wilson' };   // picked for Grok on an app's "Who's watching?" screen
 const CHOICES = { style: ['orb', 'glow'], textSize: ['small', 'medium', 'large'], duck: [100, 40, 20, 8, 0],
                   closeAfter: [3, 5, 10, 20], voiceLevel: [0.6, 1, 1.5] };
 
@@ -286,7 +286,7 @@ function saveSettings(patch) {
     const v = patch[k];
     if (k === 'voice' && typeof v === 'string' && /^[a-z0-9_-]{2,40}$/.test(v)) st.voice = v;
     else if (k === 'screen') st.screen = !!v;
-    else if (k === 'appProfile' && typeof v === 'string' && v.trim().length <= 40) st.appProfile = v.trim();
+    else if ((k === 'appProfile' || k === 'atvUser') && typeof v === 'string' && v.trim().length <= 40) st[k] = v.trim();
     else if (CHOICES[k] && CHOICES[k].indexOf(v) >= 0) st[k] = v;
   }
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(st, null, 2));
@@ -743,6 +743,12 @@ function atvRemote() {
     ATV.key = key;
     ATV.remote = new appletv.Remote(a.device, a.creds);
     ATV.remote.on('lost', () => scheduleRemote());
+    // Woken up: tvOS shows "Who's watching?"; picking the usual user over the network clears it.
+    let prevPower = null;
+    ATV.remote.on('update', (st) => {
+      if (st.power === 'awake' && prevPower && prevPower !== 'awake') setTimeout(() => ensureAtvUser('the Apple TV woke'), 1500);
+      prevPower = st.power;
+    });
   }
   return ATV.remote;
 }
@@ -773,6 +779,21 @@ function startAppleTv() {
   if (!atvConfig()) return;
   atvRemote().connect().then(() => log('apple tv: remote connected')).catch((e) => { log('apple tv: remote:', e.message); scheduleRemote(); });
   startAirPlay();
+}
+
+let atvUserAt = 0;
+async function ensureAtvUser(why) {
+  if (Date.now() - atvUserAt < 8000) return;       // once per wake
+  atvUserAt = Date.now();
+  const want = settings().atvUser;
+  if (!want) return;
+  try {
+    const list = await withAtv((x) => x.accounts());
+    const u = bestMatch(list, want, 'name');
+    if (!u) return log('apple tv: no user called', want);
+    await withAtv((x) => x.switchAccount(u.id));
+    log('apple tv: user', u.name, '(' + why + ')');
+  } catch (e) { log('apple tv: user switch failed:', e.message); }
 }
 
 // Runs f(remote), recovering the way a press does: a new address (DHCP), or keys refused (pair again,
@@ -819,7 +840,10 @@ function bestMatch(list, name, key) {
 // For anything that changes what the Apple TV shows: wake it, and put it on screen.
 async function atvToFront() {
   const r = atvRemote();
-  if (r.state.power === 'asleep' || r.state.power === 'screensaver') await withAtv((x) => x.button('wake')).catch(() => {});
+  if (r.state.power === 'asleep' || r.state.power === 'screensaver') {
+    await withAtv((x) => x.button('wake')).catch(() => {});
+    await wait(1500); atvUserAt = 0; await ensureAtvUser('Grok woke it');
+  }
   if (frontApp !== 'com.webos.app.hdmi1') await luna('luna://com.webos.applicationManager/launch', { id: 'com.webos.app.hdmi1' });
 }
 function nowPlaying() {
@@ -970,7 +994,7 @@ async function appleTv(a) {
       await atvPress(button, a.times || 1, a.hold ? 1000 : 0);
       return { ok: true };
     }
-    case 'wake': await atvPress('wake'); await atvToFront(); return { ok: true };
+    case 'wake': await atvPress('wake'); await atvToFront(); await wait(1500); atvUserAt = 0; await ensureAtvUser('Grok woke it'); return { ok: true };
     case 'sleep': await atvPress('sleep'); return { ok: true };
     case 'apps': return { apps: (await atvApps()).map((x) => x.name) };
     case 'open_app': {
@@ -1153,9 +1177,34 @@ function preload(ms) {
   }, ms);
 }
 
-async function onMicPress() {
+// The mic button, straight from tv/remote-grab.py (its raw key code, learned once from LG's log
+// line): Grok opens ~0.9 s sooner than through the log, which stays as the fallback.
+const MIC_KEY_FILE = '/var/lib/grokvoice/mic-key';
+let micKey = null, keyPressAt = 0;
+try { micKey = parseInt(fs.readFileSync(MIC_KEY_FILE, 'utf8'), 10) || null; } catch (e) {}
+const recentKeys = [];      // [code, time] from the remote, last few seconds
+const NOT_MIC = new Set([1, 28, 103, 105, 106, 108, 113, 114, 115, 158, 352, 773, 1198]);   // arrows, OK, back, volume, mute...
+function onRemoteKey(code) {
+  const now = Date.now();
+  recentKeys.push([code, now]);
+  while (recentKeys.length && now - recentKeys[0][1] > 4000) recentKeys.shift();
+  if (micKey && code === micKey) { keyPressAt = now; onMicPress('key'); }
+}
+function learnMicKey(line) {
+  if (micKey) return;
+  const m = /^(\d{4}-\d\d-\d\dT[\d:.]+Z)/.exec(line);
+  const t = m ? Date.parse(m[1]) : Date.now() - 900;
+  const c = recentKeys.filter(([k, at]) => !NOT_MIC.has(k) && at >= t - 600 && at <= t + 400).pop();
+  if (!c) return;
+  micKey = c[0];
+  try { fs.writeFileSync(MIC_KEY_FILE, String(micKey)); } catch (e) {}
+  log('mic button: learned key code', micKey);
+}
+
+async function onMicPress(via) {
   const now = Date.now();
   if (now - lastPress < 600) return;
+  if (via !== 'key' && now - keyPressAt < 2500) return;     // the log's copy of a press already handled
   lastPress = now;
   startCapture('button');
   if (!frozen) freezeFrames();
@@ -1200,7 +1249,9 @@ function followSyslog() {
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
-      if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_VOICE"') >= 0) onMicPress();
+      if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_VOICE"') >= 0) { learnMicKey(line); onMicPress('log'); }
+      if (line.indexOf('NL_POWER_STATE') >= 0 && /"new":"Active"/.test(line) && atvConfig())
+        setTimeout(() => { atvUserAt = 0; ensureAtvUser('the TV turned on'); }, 5000);
       if (line.indexOf('NL_APP_LAUNCH') >= 0 && UNWANTED.some((id) => line.indexOf('"' + id + '"') >= 0))
         setTimeout(() => closeUnwanted().catch(() => {}), 4000);
       if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_HOME"') >= 0) { dismissGrok('home'); homeEvent(line, 'key'); }
@@ -1407,6 +1458,7 @@ http.createServer(async (req, res) => {
     if (url === '/bench/frames') { FRAME_EVERY_MS = parseInt(new URL(req.url, 'http://x').searchParams.get('ms') || '1000', 10); res.writeHead(200, cors); return res.end(String(FRAME_EVERY_MS)); }
     if (url === '/bench/fps') { const bq = new URL(req.url, 'http://x').searchParams; benchFps = parseFloat(bq.get('fps') || '0'); benchMode = bq.get('mode') || ''; res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/bench/stat') { res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors)); return res.end(JSON.stringify({ fps: benchFps, mode: benchMode, frameMs: FRAME_EVERY_MS, captured: framesCaptured, frozen: !!frozen, framing, tvOn, front: frontApp, screen: settings().screen })); }
+    if (url === '/remote/key') { onRemoteKey(parseInt(new URL(req.url, 'http://x').searchParams.get('code') || '0', 10)); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/log') { log('page:', (new URL(req.url, 'http://x').searchParams.get('m') || '').slice(0, 3000)); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/hidden') { overlayVisible = false; duck(false); unfreezeFrames(); log('overlay hidden (kept loaded)'); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/preload') { duck(false); unfreezeFrames(); preload(1500); res.writeHead(200, cors); return res.end('ok'); }

@@ -673,7 +673,11 @@
 
   function applySettings() {
     ['orb', 'glow', 'lite', 'liteglow'].forEach(function (x) { body.classList.toggle('style-' + x, cfg.style === x); });
-    var motion = (bench && bench.motion) || cfg.motion || 'reactive';
+    // The settings' orb and glow are drawn as lite layers (same layout classes kept).
+    var useLite = lite();
+    body.classList.toggle('lite-orb', useLite && (cfg.style === 'orb' || cfg.style === 'lite'));
+    body.classList.toggle('lite-glow', useLite && (cfg.style === 'glow' || cfg.style === 'liteglow'));
+    var motion = (bench && bench.motion) || cfg.motion || 'static';
     $('lorb').classList.toggle('pulse', motion === 'pulse'); $('lglow').classList.toggle('pulse', motion === 'pulse');
     ['small', 'medium', 'large'].forEach(function (x) { body.classList.toggle('text-' + x, cfg.textSize === x); });
     sizeCanvas();
@@ -707,20 +711,14 @@
       g.translate(x, H);
       g.scale(1, flat);
       var gr = g.createRadialGradient(0, 0, 0, 0, 0, rx);
-      gr.addColorStop(0, rgba(c, 0.5 + level * 0.4));
-      gr.addColorStop(0.35, rgba(colors[1], 0.22 + level * 0.18));
+      gr.addColorStop(0, rgba(c, 0.32 + level * 0.25));
+      gr.addColorStop(0.3, rgba(colors[1], 0.2 + level * 0.14));
+      gr.addColorStop(0.65, rgba(colors[1], 0.06));
       gr.addColorStop(1, rgba(colors[2], 0));
       g.fillStyle = gr;
       g.beginPath(); g.arc(0, 0, rx, Math.PI, 2 * Math.PI); g.fill();
       g.restore();
     }
-    // A hairline of light at the very edge.
-    var line = g.createLinearGradient(0, 0, W, 0);
-    line.addColorStop(0, rgba(colors[1], 0));
-    line.addColorStop(0.5, rgba(colors[0], 0.45 + level * 0.4));
-    line.addColorStop(1, rgba(colors[1], 0));
-    g.fillStyle = line;
-    g.fillRect(0, H - 2, W, 2);
     g.globalCompositeOperation = 'source-over';
   }
 
@@ -737,7 +735,9 @@
   var level = 0, t0 = performance.now();
 
   var looping = false;
-  function lite() { return cfg.style === 'lite' || cfg.style === 'liteglow'; }
+  // Measured (tv/bench.js): any per-frame motion costs the TV ~40-90% of a core; a still layer ~2%.
+  // So the orb and the glow are pre-drawn, still layers; the canvas is only for benchmarks.
+  function lite() { return !(bench && (bench.style === 'orb' || bench.style === 'glow')); }
   function drawing() { return body.classList.contains('shown') && !document.hidden && !lite(); }
   function startLoop() { if (!looping && drawing()) { looping = true; requestAnimationFrame(frame); } }
   // Light on the TV: about 20 frames a second while something is happening, 5 while idle.
@@ -838,7 +838,12 @@
   var bench = null, benchTimer = null;
   function runBench(b) {
     clearInterval(benchTimer);
-    if (b === 'off') { var was = bench; bench = null; body.classList.remove('agent'); if (was) { loadSettings(); closeNow(); } return; }
+    if (b === 'off') {      // never leaves the window up
+      var was = bench; bench = null; body.classList.remove('agent');
+      if (was) loadSettings();
+      if (was || !document.hidden) closeNow();
+      return;
+    }
     bench = b;
     cfg.style = b.style || 'orb'; applySettings();
     setState(b.state || 'idle'); clearTimeout(idleTimer);
@@ -859,8 +864,12 @@
     wake();
   }, true);      // the mic button, while loaded
   document.addEventListener('visibilitychange', function () {
-    var p = launchParams();
-    if (!document.hidden && !p.dismiss && !p.bench) wake();
+    if (document.hidden) return;
+    // The launch's own event (a benchmark, or a dismiss) may come just after: let it decide first.
+    setTimeout(function () {
+      var p = launchParams();
+      if (!document.hidden && !p.dismiss && !p.bench && !bench) wake();
+    }, 120);
   });
   window.addEventListener('keydown', function (e) {
     var k = e.keyCode, card = body.classList.contains('has-widget');
@@ -873,7 +882,7 @@
   var liteLevel = 0;
   setInterval(function () {
     if (!lite() || document.hidden || !body.classList.contains('shown')) return;
-    var motion = (bench && bench.motion) || cfg.motion || 'reactive';
+    var motion = (bench && bench.motion) || cfg.motion || 'static';
     if (motion !== 'reactive') return;
     var t = Date.now() / 1000;
     var want = bench && bench.state && bench.state !== 'idle' ? 0.35 + 0.3 * Math.sin(t * 7) * Math.sin(t * 2.3) :
@@ -882,7 +891,7 @@
     micLevel *= 0.8;
     liteLevel += (want - liteLevel) * 0.5;
     drawn++;
-    if (cfg.style === 'lite') $('lorb').style.transform = 'scale(' + (0.92 + liteLevel * 0.45).toFixed(3) + ')';
+    if (body.classList.contains('lite-orb')) $('lorb').style.transform = 'scale(' + (0.92 + liteLevel * 0.45).toFixed(3) + ')';
     else $('lglow').style.transform = 'scaleY(' + (0.7 + liteLevel * 0.8).toFixed(3) + ')';
   }, 100);
   startLoop();

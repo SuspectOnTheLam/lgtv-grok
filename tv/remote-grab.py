@@ -104,6 +104,21 @@ def atv_home(times):
         print('apple tv home failed:', e, flush=True)
 
 
+# Every key press, told to the grokvoice helper as it happens (it learns which one is the mic button
+# and opens Grok at once, instead of ~0.9 s later through LG's system log). A background thread
+# sends them, so the remote never waits.
+import queue
+KEYQ = queue.Queue(maxsize=50)
+def report_keys():
+    while True:
+        code = KEYQ.get()
+        try: urllib.request.urlopen('http://127.0.0.1:8791/remote/key?code=%d' % code, timeout=1).read()
+        except Exception: pass
+def report_key(code):
+    try: KEYQ.put_nowait(code)
+    except queue.Full: pass
+
+
 # What's in front, kept fresh in the background (motion comes too often to ask each time).
 FRONT = {'app': ''}
 NO_POINTER = '/var/lib/grokvoice/pointer-on-hdmi'   # this file: keep the pointer on HDMI inputs
@@ -158,6 +173,7 @@ def main():
     dropped = {}
     open(ACTIVE, 'w').write(str(os.getpid()))
     threading.Thread(target=watch_front, daemon=True).start()
+    threading.Thread(target=report_keys, daemon=True).start()
     threading.Thread(target=serve_keys, args=(ui,), daemon=True).start()
     end = time.time() + run_for if run_for else None
     try:
@@ -180,6 +196,7 @@ def main():
             for i in range(0, len(data) - SZ + 1, SZ):
                 _, _, typ, code, val = struct.unpack_from(FMT, data, i)
                 now = time.time()
+                if typ == EV_KEY and val == 1 and code != HOME: report_key(code)
                 if typ == EV_KEY and code == HOME:
                     if val == 1:
                         on_atv = taps > 0 or front_is_appletv()
