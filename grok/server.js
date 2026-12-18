@@ -1153,6 +1153,21 @@ async function onMicPress() {
   log('mic button: overlay', r.returnValue === false ? 'failed: ' + r.errorText : 'opened');
 }
 
+// LG Channels: LG keeps it loaded in the background (memory the TV is short of). Closed whenever
+// it runs without being on screen; opening it yourself still works.
+const UNWANTED = ['com.webos.app.lgchannels'];
+async function closeUnwanted() {
+  const r = await luna('luna://com.webos.applicationManager/running', {});
+  for (const a of (r.running || [])) {
+    if (UNWANTED.includes(a.id) && frontApp !== a.id) {
+      await luna('luna://com.webos.applicationManager/closeByAppId', { id: a.id });
+      log('closed in the background:', a.id);
+    }
+  }
+}
+setInterval(() => closeUnwanted().catch(() => {}), 120000);
+setTimeout(() => closeUnwanted().catch(() => {}), 30000);
+
 // Home closes Grok (and stops anything it is doing on the Apple TV).
 let overlayVisible = false;
 function dismissGrok(why) {
@@ -1176,6 +1191,8 @@ function followSyslog() {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
       if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_VOICE"') >= 0) onMicPress();
+      if (line.indexOf('NL_APP_LAUNCH') >= 0 && UNWANTED.some((id) => line.indexOf('"' + id + '"') >= 0))
+        setTimeout(() => closeUnwanted().catch(() => {}), 4000);
       if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_HOME"') >= 0) { dismissGrok('home'); homeEvent(line, 'key'); }
       // Not every press is logged as a button: LG's key handler launching Home is a press too.
       if (line.indexOf('NL_APP_LAUNCH_BEGIN') >= 0 && line.indexOf('"com.webos.app.home"') >= 0 &&
@@ -1279,7 +1296,10 @@ http.createServer(async (req, res) => {
           const name = atvPairing.dev.name; atvPairing = null;
           return json({ paired: name });
         }
-        if (url === '/atv/press' && (q.get('button') || 'home') === 'home') dismissGrok('home');
+        // Home while Grok is open only closes Grok; the Apple TV gets Home again once it's closed.
+        if (url === '/atv/press' && (q.get('button') || 'home') === 'home' && overlayVisible) {
+          dismissGrok('home'); return json({ ok: true, grokClosed: true });
+        }
         if (url === '/atv/press') { await atvPress(q.get('button') || 'home', parseInt(q.get('times') || '1', 10), parseInt(q.get('hold') || '0', 10)); return json({ ok: true }); }
         if (url === '/atv/status') {
           const r = atvConfig() ? atvRemote() : null;
