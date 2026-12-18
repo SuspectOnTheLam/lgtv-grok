@@ -159,7 +159,10 @@ async function describe(shots, question) {
   content.push({ type: 'text', text: (shots.length > 1
       ? shots.length + ' frames of the TV screen, oldest first, over the last ' + span + ' seconds. '
       : 'The TV screen. ') + 'It is showing: ' + where + '.' +
-    (question ? ' The user asks: ' + question : ' Describe what is on screen and what is happening.') });
+    (question ? ' The user asks: ' + question : ' Describe what is on screen and what is happening.') +
+    (frozen && frozen.live ? ' These were taken just now, with the voice assistant open: ignore its overlay (a glowing orb, ' +
+      'captions or cards, a colored glow around the edges) and describe what is underneath. Say which item is selected ' +
+      '(highlighted) if it is a menu.' : '') });
   const r = await fetch('https://api.x.ai/v1/chat/completions', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
@@ -181,10 +184,17 @@ async function describe(shots, question) {
   return ((body.choices && body.choices[0] && body.choices[0].message && body.choices[0].message.content) || '').trim();
 }
 
+// Grok changed what's on screen (opened an app, navigated...): the frames from the press are the past.
+function screenChanged() { if (frozen) frozen.stale = true; }
+const FRESH_AFTER_MS = 20000;
+
 async function screenDescription(q) {
-  if (!frozen || !frozen.frames.length) {          // opened without a press, or nothing buffered yet
-    const f = await grabFrame();
-    frozen = { at: Date.now(), frames: f ? [f] : [], described: null };
+  const old = frozen && (frozen.stale || Date.now() - frozen.at > FRESH_AFTER_MS);
+  if (!frozen || !frozen.frames.length || old) {   // now, not the press: two frames, to see what moves
+    const a = await grabFrame();
+    await new Promise((r) => setTimeout(r, 700));
+    const b = await grabFrame();
+    frozen = { at: Date.now(), frames: [a, b].filter(Boolean), described: null, live: true };
   }
   if (!frozen.frames.length) throw new Error('nothing captured');
   if (q) return describe(frozen.frames, q);
@@ -555,6 +565,8 @@ async function tvDetails(section) {
 
 async function runTool(name, a) {
   a = a || {};
+  if (name === 'open_app' || name === 'switch_input' ||
+      (name === 'apple_tv' && !['status', 'now_playing', 'apps', 'profiles', 'read_text'].includes(a.action))) screenChanged();
   switch (name) {
     case 'get_tv_info': return tvInfo();
     case 'get_tv_details': return tvDetails(a.section);
