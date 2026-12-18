@@ -806,6 +806,20 @@
     stopMic();
     stopPlayback();
     if (ws) try { ws.close(); } catch (e) {}
+    ws = null; wsReady = null; responding = false;
+    // Hide, don't close: the page stays loaded (kept alive), so the next press shows it at once.
+    // Hidden, it takes no keys; nothing is connected to xAI until the next press.
+    var sysObj = window.webOSSystem || window.PalmSystem;
+    if (sysObj && typeof sysObj.hide === 'function') {
+      try {
+        if (typeof sysObj.keepAlive === 'function') sysObj.keepAlive(true);
+        hideWidget(); text(heardEl, ''); text(replyEl, '');
+        body.classList.remove('shown');
+        fetch(HELPER + '/hidden', { method: 'POST', keepalive: true }).catch(function () {});
+        sysObj.hide();
+        return;
+      } catch (e) {}
+    }
     // The helper loads it again, hidden, a moment after it closes: the next press shows it at once.
     fetch(HELPER + '/preload', { method: 'POST', keepalive: true }).catch(function () {});
     window.close();                  // an overlay closes itself; Back is not passed on
@@ -824,8 +838,14 @@
     loadSettings();
     listen();
   }
-  document.addEventListener('webOSRelaunch', wake, true);      // the mic button, while loaded
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) wake(); });
+  // The helper asks to dismiss (Home was pressed) by relaunching with { dismiss: true }.
+  function launchParams() { try { return JSON.parse((window.webOSSystem || window.PalmSystem).launchParams || '{}') || {}; } catch (e) { return {}; } }
+  document.addEventListener('webOSRelaunch', function (e) {
+    var p = (e && e.detail) || launchParams();
+    if (p && p.dismiss) { if (!document.hidden) close(); return; }
+    wake();
+  }, true);      // the mic button, while loaded
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && !launchParams().dismiss) wake(); });
   window.addEventListener('keydown', function (e) {
     var k = e.keyCode, card = body.classList.contains('has-widget');
     if (card && (k === 38 || k === 40)) { e.preventDefault(); scrollCard(k === 38 ? -1 : 1); }      // Up/Down
@@ -835,6 +855,7 @@
 
   requestAnimationFrame(frame);
   loadSettings();
+  try { (window.webOSSystem || window.PalmSystem).keepAlive(true); } catch (e) {}
   if (document.hidden) {
     // Preloaded: nothing to do until shown. Nothing talks to xAI until the button is pressed
     // (no connection held open, no tokens fetched ahead), so no API credits go on waiting.

@@ -1160,7 +1160,10 @@ function dismissGrok(why) {
   if (!overlayVisible) return;
   overlayVisible = false;
   log('grok dismissed:', why);
-  luna('luna://com.webos.applicationManager/closeByAppId', { id: OVERLAY_APP }).then(() => preload(1200));
+  // The page hides itself (staying loaded); closing it is only the fallback.
+  luna('luna://com.webos.applicationManager/launch', { id: OVERLAY_APP, params: { dismiss: true } }).then((r) => {
+    if (r.returnValue === false) luna('luna://com.webos.applicationManager/closeByAppId', { id: OVERLAY_APP }).then(() => preload(1200));
+  });
 }
 
 function followSyslog() {
@@ -1365,6 +1368,8 @@ http.createServer(async (req, res) => {
     }
     // Only the capture the page holds: not one a new button press has just started.
     // The overlay closed: sound back up, the frames roll again, and it loads hidden for next time.
+    if (url === '/log') { log('page:', (new URL(req.url, 'http://x').searchParams.get('m') || '').slice(0, 3000)); res.writeHead(200, cors); return res.end('ok'); }
+    if (url === '/hidden') { overlayVisible = false; duck(false); unfreezeFrames(); log('overlay hidden (kept loaded)'); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/preload') { duck(false); unfreezeFrames(); preload(1500); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/mic/stop') { if (cap && cap.claimed) endCapture(cap, 'asked'); res.writeHead(200, cors); return res.end('ok'); }
     res.writeHead(404, cors); res.end('not found');
