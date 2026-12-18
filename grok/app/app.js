@@ -693,11 +693,11 @@
   function drawGlow(t) {
     g.clearRect(0, 0, W, H);
     g.globalCompositeOperation = 'lighter';
-    var blooms = 6, flat = 0.32;
+    var blooms = 3, flat = 0.32;
     for (var k = 0; k < blooms; k++) {
       var x = W * ((k + 0.5) / blooms) + Math.sin(t * (0.3 + k * 0.06) + k * 1.9) * W * 0.07;
       // Tallest (loud, at the peak of its sway) ~0.65 of the strip: it always fades out inside it.
-      var rx = W * 0.165 * (1 + level * 0.8) * (0.85 + 0.2 * Math.sin(t * 0.8 + k * 1.3));
+      var rx = W * 0.3 * (1 + level * 0.6) * (0.85 + 0.2 * Math.sin(t * 0.8 + k * 1.3));
       var c = colors[k % 2 === 0 ? 0 : 1];
       g.save();
       g.translate(x, H);
@@ -735,6 +735,8 @@
   var looping = false;
   function drawing() { return body.classList.contains('shown') && !document.hidden; }
   function startLoop() { if (!looping && drawing()) { looping = true; requestAnimationFrame(frame); } }
+  // Light on the TV: about 20 frames a second while something is happening, 5 while idle.
+  function nextFrame() { setTimeout(function () { requestAnimationFrame(frame); }, state === 'idle' ? 200 : 50); }
   function frame(now) {
     if (!drawing()) { looping = false; return; }     // hidden: draw nothing, use nothing
     var t = (now - t0) / 1000;
@@ -746,52 +748,31 @@
     micLevel *= 0.92;
     level += (want - level) * 0.18;
 
-    if (cfg.style === 'glow') { drawGlow(t); syncReply(); requestAnimationFrame(frame); return; }
+    if (cfg.style === 'glow') { drawGlow(t); syncReply(); nextFrame(); return; }
 
     g.clearRect(0, 0, W, H);
-    g.globalCompositeOperation = 'lighter';
-
-    // Wide halo.
-    var halo = g.createRadialGradient(CX, CY, 0, CX, CY, R * (2.1 + level * 1.0));
-    halo.addColorStop(0, rgba(colors[1], 0.22 + level * 0.25));
-    halo.addColorStop(1, rgba(colors[2], 0));
-    g.fillStyle = halo;
-    g.fillRect(0, 0, W, H);
-
-    // Three drifting, breathing blobs.
+    // One soft, breathing blob: little to draw.
     var spin = state === 'thinking' ? t * 1.6 : t * 0.35;
-    for (var k = 0; k < 3; k++) {
-      var r0 = R * (0.92 - k * 0.12) * (1 + level * 0.55);
-      var amp = 0.05 + level * (0.22 - k * 0.04);
-      g.beginPath();
-      for (var a = 0; a <= 64; a++) {
-        var th = (a / 64) * Math.PI * 2;
-        var n = Math.sin(3 * th + spin * (1 + k * 0.3) + k) * 0.5 +
-                Math.sin(5 * th - t * (0.9 + k * 0.2) + 2 * k) * 0.3 +
-                Math.sin(2 * th + t * 0.6 + k * 1.7) * 0.2;
-        var rr = r0 * (1 + amp * n);
-        var x = CX + Math.cos(th) * rr, y = CY + Math.sin(th) * rr;
-        if (a === 0) g.moveTo(x, y); else g.lineTo(x, y);
-      }
-      g.closePath();
-      var fill = g.createRadialGradient(CX - r0 * 0.25, CY - r0 * 0.3, r0 * 0.05, CX, CY, r0 * 1.1);
-      fill.addColorStop(0, rgba(colors[0], 0.55 - k * 0.1));
-      fill.addColorStop(0.6, rgba(colors[1], 0.35 - k * 0.08));
-      fill.addColorStop(1, rgba(colors[2], 0));
-      g.fillStyle = fill;
-      g.fill();
+    var r0 = R * (0.95 + level * 0.6), amp = 0.05 + level * 0.2;
+    g.beginPath();
+    for (var a = 0; a <= 32; a++) {
+      var th = (a / 32) * Math.PI * 2;
+      var n = Math.sin(3 * th + spin) * 0.6 + Math.sin(2 * th - t * 0.8) * 0.4;
+      var rr = r0 * (1 + amp * n);
+      var x = CX + Math.cos(th) * rr, y = CY + Math.sin(th) * rr;
+      if (a === 0) g.moveTo(x, y); else g.lineTo(x, y);
     }
+    g.closePath();
+    var fill = g.createRadialGradient(CX - r0 * 0.25, CY - r0 * 0.3, r0 * 0.05, CX, CY, r0 * 1.15);
+    fill.addColorStop(0, rgba([255, 255, 255], 0.55 + level * 0.35));
+    fill.addColorStop(0.35, rgba(colors[0], 0.6));
+    fill.addColorStop(0.75, rgba(colors[1], 0.35));
+    fill.addColorStop(1, rgba(colors[2], 0));
+    g.fillStyle = fill;
+    g.fill();
 
-    // A bright core.
-    var core = g.createRadialGradient(CX, CY, 0, CX, CY, R * (0.5 + level * 0.3));
-    core.addColorStop(0, rgba([255, 255, 255], 0.35 + level * 0.4));
-    core.addColorStop(1, rgba(colors[0], 0));
-    g.fillStyle = core;
-    g.beginPath(); g.arc(CX, CY, R * (0.5 + level * 0.3), 0, Math.PI * 2); g.fill();
-
-    g.globalCompositeOperation = 'source-over';
     syncReply();
-    requestAnimationFrame(frame);
+    nextFrame();
   }
 
   function rgba(c, a) { return 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + Math.max(0, a).toFixed(3) + ')'; }

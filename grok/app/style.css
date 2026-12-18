@@ -279,30 +279,12 @@ body.pinned.style-glow #stack .card { max-height: calc(1080px - 92px - 70px - 48
 .np-bar i { display: block; height: 100%; background: rgba(255,255,255,0.85); border-radius: 3px; }
 .np-times { display: flex; justify-content: space-between; font-size: 17px; color: rgba(255,255,255,0.55); margin-top: 8px; font-variant-numeric: tabular-nums; }
 
-/* Grok driving the TV (several steps on its own): a glow around every edge, turning slowly.
-   Cheap for the TV's GPU: one big conic gradient that only rotates (a transform), seen through
-   a mask that keeps the edges, soft for the wide glow and tight for the bright line. */
+/* Grok driving the TV (several steps on its own): a soft colored edge all around. Static, drawn
+   once; only its opacity changes (fade in and out), the cheapest thing the TV can animate. */
 #agent { position: fixed; inset: 0; z-index: 5; pointer-events: none; opacity: 0; visibility: hidden;
-  transition: opacity 1.1s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 1.1s; }
-body.agent #agent { opacity: 1; visibility: visible; transition: opacity 0.7s cubic-bezier(0.2, 0, 0, 1), visibility 0s; }
-/* Off (or fading out): nothing animates, so it costs nothing. */
-#agent .spin::before, #agent .wide { animation-play-state: paused; }
-body.agent #agent .spin::before, body.agent #agent .wide { animation-play-state: running; }
-#agent .spin { position: absolute; inset: 0; overflow: hidden; }
-#agent .spin::before { content: ''; position: absolute; left: 50%; top: 50%; width: 2300px; height: 2300px;
-  margin: -1150px 0 0 -1150px; will-change: transform; animation: agent-turn 9s linear infinite;
-  background: conic-gradient(from 0deg, #5b8cff, #a66bff, #ff6fae, #ffb36b, #6be0ff, #5b8cff 50%,
-                             #a66bff, #ff6fae, #ffb36b, #6be0ff, #5b8cff); }
-#agent .wide { opacity: 0.85;
-  -webkit-mask: linear-gradient(to right, #000, rgba(0,0,0,0.35) 46px, transparent 150px, transparent calc(100% - 150px), rgba(0,0,0,0.35) calc(100% - 46px), #000),
-                linear-gradient(to bottom, #000, rgba(0,0,0,0.35) 46px, transparent 150px, transparent calc(100% - 150px), rgba(0,0,0,0.35) calc(100% - 46px), #000);
-  -webkit-mask-composite: source-over; animation: agent-breathe 3.2s ease-in-out infinite; }
-#agent .line { opacity: 0.95;
-  -webkit-mask: linear-gradient(to right, #000, #000 3px, transparent 9px, transparent calc(100% - 9px), #000 calc(100% - 3px), #000),
-                linear-gradient(to bottom, #000, #000 3px, transparent 9px, transparent calc(100% - 9px), #000 calc(100% - 3px), #000);
-  -webkit-mask-composite: source-over; }
-@keyframes agent-turn { to { transform: rotate(360deg); } }
-@keyframes agent-breathe { 0%, 100% { opacity: 0.62; } 50% { opacity: 0.95; } }
+  box-shadow: inset 0 0 70px 6px rgba(110, 120, 255, 0.55), inset 0 0 18px 2px rgba(190, 140, 255, 0.7);
+  transition: opacity 0.9s ease, visibility 0s linear 0.9s; }
+body.agent #agent { opacity: 1; visibility: visible; transition: opacity 0.6s ease, visibility 0s; }
 
 /* The navigate loop's current thought, under the orb: a sentence, not a label */
 #status.thought { text-transform: none; letter-spacing: 0.01em; font-size: 19px; color: rgba(255,255,255,0.78);
