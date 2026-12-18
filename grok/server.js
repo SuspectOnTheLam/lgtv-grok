@@ -655,6 +655,7 @@ function endCapture(c, why) {
   if (c.sub) c.sub.kill();
   if (c.sock) c.sock.destroy();
   luna(VOICE + '/stopStreaming', { deviceType: c.device || 'remote' });
+  if (c.raw && c.raw.length) { try { fs.writeFileSync('/tmp/hilg-last.raw', Buffer.concat(c.raw)); } catch (e) {} c.raw = null; }
   if (c.client && !c.client.writableEnded) c.client.end();
   log('mic stopped:', why, '(' + c.bytes + ' bytes)');
 }
@@ -672,11 +673,28 @@ function startCapture(why, device) {
   luna(VOICE + '/stopStreaming', { deviceType: device }).then(() => attempt(c));
   return c;
 }
+// The far-field mic is quiet (you're metres away): automatic gain from the speech peaks (a peak
+// envelope that rises fast and falls slowly, so pauses aren't pumped up), up to 6x, soft-limited.
+// The raw 5-channel audio of the last "Hi LG" is kept in memory and written to /tmp for tuning.
+const AGC_TARGET = 14000, AGC_MAX = 6;
 function farfieldToMono(c, d) {
+  if (!c.raw) c.raw = [];
+  if (c.rawBytes === undefined) c.rawBytes = 0;
+  if (c.rawBytes < 4000000) { c.raw.push(d); c.rawBytes += d.length; }
   const buf = c.rest.length ? Buffer.concat([c.rest, d]) : d;
   const frame = FARFIELD_CHANNELS * 2, frames = Math.floor(buf.length / frame);
   const out = Buffer.alloc(frames * 2);
-  for (let i = 0; i < frames; i++) out.writeInt16LE(buf.readInt16LE(i * frame + FARFIELD_KEEP * 2), i * 2);
+  if (c.peak === undefined) { c.peak = 1500; c.gain = 3; }
+  for (let i = 0; i < frames; i++) {
+    const v = buf.readInt16LE(i * frame + FARFIELD_KEEP * 2);
+    const a = Math.abs(v);
+    c.peak = a > c.peak ? c.peak + (a - c.peak) * 0.02 : c.peak * 0.99995;     // fast up, ~1.3 s down
+    const want = Math.max(1, Math.min(AGC_MAX, AGC_TARGET / Math.max(c.peak, 400)));
+    c.gain += (want - c.gain) * 0.0005;
+    let y = v * c.gain;
+    if (y > 24000) y = 24000 + (y - 24000) * 0.15; else if (y < -24000) y = -24000 + (y + 24000) * 0.15;   // soft limit
+    out.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(y))), i * 2);
+  }
   c.rest = buf.subarray(frames * frame);
   return out;
 }

@@ -110,7 +110,7 @@
   var IN_RATE = 16000, OUT_RATE = 24000;
   var VOICE_GAIN = 2.2;             // Grok's voice, louder than the picture's sound (which is ducked)
   var FRAME = 3200;                 // 100 ms of 16 kHz 16-bit audio
-  var TAIL_SILENCE = 22400;         // 700 ms appended when the mic stops, so the VAD ends the turn
+  var TAIL_SILENCE = 41600;         // 1.3 s appended when the mic stops, so the VAD ends the turn
   var DONE_CLOSE_MS = 5000;          // after an answer, or nothing heard
   var ERROR_CLOSE_MS = 7000;
   var WIDGET_CLOSE_MS = 15000;       // a card on screen stays long enough to read
@@ -159,7 +159,9 @@
           send({ type: 'session.update', session: {
             voice: cfg.voice,
             instructions: INSTRUCTIONS,
-            turn_detection: { type: 'server_vad' },
+            // Natural pauses mid-sentence shouldn't end the turn: wait ~1.1 s of silence; a bit
+            // more sensitive than the default (the TV's own mic is quieter than the remote's).
+            turn_detection: { type: 'server_vad', threshold: 0.42, prefix_padding_ms: 400, silence_duration_ms: 1100 },
             tools: cfg.screen ? TOOLS : TOOLS.filter(function (t) { return t.name !== 'look_at_screen'; }),
             audio: {
               input: { format: { type: 'audio/pcm', rate: IN_RATE }, transcription: { model: 'grok-transcribe' } },
