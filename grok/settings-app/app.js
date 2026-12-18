@@ -45,6 +45,16 @@
   function build() {
     var acct = st.account || {};
     var v = voices.filter(function (x) { return x.id === st.voice; })[0];
+    if (page === 'convs') return buildConvs();
+    rows = [{ id: 'convs', label: 'Conversations',
+              hint: convs.length ? 'Last: ' + when(convs[0].at) : 'Press the mic button and ask Grok anything',
+              value: convs.length ? String(convs.length) : '', action: true }];
+    rows = rows.concat(settingsRows(acct, v));
+    render();
+  }
+
+  // Past conversations: a page of their own, so the settings are right below the one row above.
+  function buildConvs() {
     rows = [{ section: 'Conversations' }];
     if (!convs.length) rows.push({ id: 'noconv', label: 'No conversations yet', hint: 'Press the mic button and ask Grok anything', info: true });
     convs.slice(0, 12).forEach(function (c, i) {
@@ -55,14 +65,18 @@
                         (cards ? ' \u00b7 ' + cards + (cards === 1 ? ' card' : ' cards') : ''),
                   value: 'Open', action: true });
     });
-    rows = rows.concat([
+    render();
+  }
+
+  function settingsRows(acct, v) {
+    var rows = [
       { section: 'Account' },
       { id: 'account', label: acct.set ? 'Signed in' : 'Not signed in',
         hint: acct.set ? 'xAI API key \u201c' + (acct.name || 'key') + '\u201d' : 'Grok needs an xAI API key',
         value: acct.set ? acct.ends : '', info: true },
       { id: 'phone', label: acct.set ? 'Use a different key' : 'Sign in with your phone', hint: 'Paste a key on a phone on this Wi-Fi', value: 'Open', action: true },
       { id: 'typekey', label: 'Enter a key on the TV', hint: 'With the on-screen keyboard', value: 'Type', action: true }
-    ]);
+    ];
     if (acct.set) rows.push({ id: 'signout', label: 'Sign out', hint: 'Remove the key from this TV',
                               value: signOutArmed ? 'Press OK again' : '', action: true, danger: true });
     rows = rows.concat([
@@ -78,7 +92,13 @@
       { id: 'duck', label: 'Turn the show down', hint: 'What\u2019s playing, while Grok listens and talks', choice: true, value: label(DUCK, st.duck) },
       { id: 'screen', label: 'Let Grok see the screen', hint: 'Only sent to xAI when Grok looks', choice: true, value: label(SCREEN, st.screen) }
     ]);
-    render();
+    return rows;
+  }
+
+  var page = 'main', mainFocus = 0;
+  function showPage(p) {
+    if (p === 'convs') { mainFocus = focus; focus = 0; } else focus = mainFocus;
+    page = p; scrollY = 0; build();
   }
 
   function label(opts, val) {
@@ -181,6 +201,7 @@
   function activate() {
     var r = rows[focus];
     if (!r) return;
+    if (r.id === 'convs') return showPage('convs');
     if (r.id === 'conv') return openConv(convs[r.conv]);
     if (r.id === 'voice') return previewVoice();
     if (r.choice) return change(1);
@@ -363,7 +384,7 @@
     else if (k === 37) change(-1);
     else if (k === 39) change(1);
     else if (k === 13) activate();
-    else if (k === 461 || k === 27) window.close();
+    else if (k === 461 || k === 27) { if (page === 'convs') showPage('main'); else window.close(); }
     else return;
     e.preventDefault();
   });

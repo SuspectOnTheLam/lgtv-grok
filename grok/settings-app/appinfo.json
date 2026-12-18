@@ -1,6 +1,6 @@
 {
   "id": "com.local.grok.settings",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "vendor": "local",
   "type": "web",
   "main": "index.html",
