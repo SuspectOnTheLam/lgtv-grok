@@ -732,7 +732,11 @@
   var colors = PALETTES.idle.map(function (c) { return c.slice(); });
   var level = 0, t0 = performance.now();
 
+  var looping = false;
+  function drawing() { return body.classList.contains('shown') && !document.hidden; }
+  function startLoop() { if (!looping && drawing()) { looping = true; requestAnimationFrame(frame); } }
   function frame(now) {
+    if (!drawing()) { looping = false; return; }     // hidden: draw nothing, use nothing
     var t = (now - t0) / 1000;
     var target = PALETTES[state] || PALETTES.idle;
     for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) colors[i][j] += (target[i][j] - colors[i][j]) * 0.06;
@@ -853,7 +857,9 @@
     else if (e.keyCode === 461 || e.keyCode === 27 || e.keyCode === 8) { e.preventDefault(); close(); } // Back
   });
 
-  requestAnimationFrame(frame);
+  startLoop();
+  setInterval(startLoop, 500);       // cheap: restarts the loop once the overlay is shown again
+  document.addEventListener('visibilitychange', startLoop);
   loadSettings();
   try { (window.webOSSystem || window.PalmSystem).keepAlive(true); } catch (e) {}
   if (document.hidden) {
