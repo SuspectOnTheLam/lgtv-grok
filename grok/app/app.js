@@ -672,14 +672,18 @@
   sizeCanvas();
 
   function applySettings() {
-    ['orb', 'glow'].forEach(function (x) { body.classList.toggle('style-' + x, cfg.style === x); });
+    ['orb', 'glow', 'lite', 'liteglow'].forEach(function (x) { body.classList.toggle('style-' + x, cfg.style === x); });
+    var motion = (bench && bench.motion) || cfg.motion || 'reactive';
+    $('lorb').classList.toggle('pulse', motion === 'pulse'); $('lglow').classList.toggle('pulse', motion === 'pulse');
     ['small', 'medium', 'large'].forEach(function (x) { body.classList.toggle('text-' + x, cfg.textSize === x); });
     sizeCanvas();
   }
   var settingsReady = Promise.resolve();
   function loadSettings() {
     settingsReady = fetch(HELPER + '/settings').then(function (r) { return r.json(); }).then(function (st) {
-      ['voice', 'style', 'textSize', 'closeAfter', 'screen', 'voiceLevel', 'front'].forEach(function (k) { if (st[k] !== undefined) cfg[k] = st[k]; });
+      ['voice', 'style', 'textSize', 'closeAfter', 'screen', 'voiceLevel', 'front'].forEach(function (k) {
+        if (st[k] !== undefined && !(bench && k === 'style')) cfg[k] = st[k];     // a benchmark keeps its own style
+      });
       setGain();
       applySettings();
     }).catch(function () {});
@@ -733,17 +737,24 @@
   var level = 0, t0 = performance.now();
 
   var looping = false;
-  function drawing() { return body.classList.contains('shown') && !document.hidden; }
+  function lite() { return cfg.style === 'lite' || cfg.style === 'liteglow'; }
+  function drawing() { return body.classList.contains('shown') && !document.hidden && !lite(); }
   function startLoop() { if (!looping && drawing()) { looping = true; requestAnimationFrame(frame); } }
   // Light on the TV: about 20 frames a second while something is happening, 5 while idle.
-  function nextFrame() { setTimeout(function () { requestAnimationFrame(frame); }, state === 'idle' ? 200 : 50); }
+  var drawn = 0;
+  function nextFrame() {
+    drawn++;
+    var ms = bench && bench.fps ? (bench.fps >= 60 ? 0 : 1000 / bench.fps) : (state === 'idle' ? 200 : 50);
+    if (!ms) requestAnimationFrame(frame); else setTimeout(function () { requestAnimationFrame(frame); }, ms);
+  }
   function frame(now) {
     if (!drawing()) { looping = false; return; }     // hidden: draw nothing, use nothing
     var t = (now - t0) / 1000;
     var target = PALETTES[state] || PALETTES.idle;
     for (var i = 0; i < 3; i++) for (var j = 0; j < 3; j++) colors[i][j] += (target[i][j] - colors[i][j]) * 0.06;
 
-    var want = state === 'listening' ? micLevel : state === 'speaking' ? outLevel() :
+    var want = bench && bench.state && bench.state !== 'idle' ? 0.35 + 0.3 * Math.sin(t * 7) * Math.sin(t * 2.3) :
+               state === 'listening' ? micLevel : state === 'speaking' ? outLevel() :
                state === 'thinking' ? 0.18 + 0.12 * Math.sin(t * 4) : 0.06 + 0.03 * Math.sin(t * 1.2);
     micLevel *= 0.92;
     level += (want - level) * 0.18;
@@ -823,14 +834,34 @@
     loadSettings();
     listen();
   }
+  // Benchmark (tv/bench.js): shown in a given look, without the mic or xAI, until { bench: 'off' }.
+  var bench = null, benchTimer = null;
+  function runBench(b) {
+    clearInterval(benchTimer);
+    if (b === 'off') { var was = bench; bench = null; body.classList.remove('agent'); if (was) { loadSettings(); closeNow(); } return; }
+    bench = b;
+    cfg.style = b.style || 'orb'; applySettings();
+    setState(b.state || 'idle'); clearTimeout(idleTimer);
+    body.classList.toggle('agent', !!b.agent);
+    drawn = 0;
+    var since = Date.now();
+    benchTimer = setInterval(function () {
+      fetch(HELPER + '/bench/fps?fps=' + (drawn * 1000 / (Date.now() - since)).toFixed(1) + '&mode=' + encodeURIComponent(b.name || '')).catch(function () {});
+    }, 2000);
+    startLoop();
+  }
   // The helper asks to dismiss (Home was pressed) by relaunching with { dismiss: true }.
   function launchParams() { try { return JSON.parse((window.webOSSystem || window.PalmSystem).launchParams || '{}') || {}; } catch (e) { return {}; } }
   document.addEventListener('webOSRelaunch', function (e) {
     var p = (e && e.detail) || launchParams();
+    if (p && p.bench) return runBench(p.bench);
     if (p && p.dismiss) { if (!document.hidden) close(); return; }
     wake();
   }, true);      // the mic button, while loaded
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && !launchParams().dismiss) wake(); });
+  document.addEventListener('visibilitychange', function () {
+    var p = launchParams();
+    if (!document.hidden && !p.dismiss && !p.bench) wake();
+  });
   window.addEventListener('keydown', function (e) {
     var k = e.keyCode, card = body.classList.contains('has-widget');
     if (card && (k === 38 || k === 40)) { e.preventDefault(); scrollCard(k === 38 ? -1 : 1); }      // Up/Down
@@ -838,12 +869,29 @@
     else if (e.keyCode === 461 || e.keyCode === 27 || e.keyCode === 8) { e.preventDefault(); close(); } // Back
   });
 
+  // Lite: no frames drawn; the layer's size follows the voice ten times a second (compositor only).
+  var liteLevel = 0;
+  setInterval(function () {
+    if (!lite() || document.hidden || !body.classList.contains('shown')) return;
+    var motion = (bench && bench.motion) || cfg.motion || 'reactive';
+    if (motion !== 'reactive') return;
+    var t = Date.now() / 1000;
+    var want = bench && bench.state && bench.state !== 'idle' ? 0.35 + 0.3 * Math.sin(t * 7) * Math.sin(t * 2.3) :
+               state === 'listening' ? micLevel : state === 'speaking' ? outLevel() :
+               state === 'thinking' ? 0.18 + 0.12 * Math.sin(t * 4) : 0.04;
+    micLevel *= 0.8;
+    liteLevel += (want - liteLevel) * 0.5;
+    drawn++;
+    if (cfg.style === 'lite') $('lorb').style.transform = 'scale(' + (0.92 + liteLevel * 0.45).toFixed(3) + ')';
+    else $('lglow').style.transform = 'scaleY(' + (0.7 + liteLevel * 0.8).toFixed(3) + ')';
+  }, 100);
   startLoop();
   setInterval(startLoop, 500);       // cheap: restarts the loop once the overlay is shown again
   document.addEventListener('visibilitychange', startLoop);
   loadSettings();
   try { (window.webOSSystem || window.PalmSystem).keepAlive(true); } catch (e) {}
-  if (document.hidden) {
+  if (launchParams().bench) runBench(launchParams().bench);
+  else if (document.hidden) {
     // Preloaded: nothing to do until shown. Nothing talks to xAI until the button is pressed
     // (no connection held open, no tokens fetched ahead), so no API credits go on waiting.
   } else {

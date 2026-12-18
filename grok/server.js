@@ -76,11 +76,12 @@ async function token() {
  */
 const SHOT = '/tmp/grok-frame.jpg';
 const VISION_MODEL = 'grok-4.20-0309-non-reasoning';
-const FRAME_EVERY_MS = 1000, KEEP_FRAMES = 12, SEND_FRAMES = 8, MAX_FRAME_AGE_MS = 30000;
+let FRAME_EVERY_MS = 1000; const KEEP_FRAMES = 12, SEND_FRAMES = 8, MAX_FRAME_AGE_MS = 30000;
 const APP_NAMES = { 'com.webos.app.hdmi1': 'HDMI 1, the Apple TV', 'com.webos.app.hdmi2': 'HDMI 2, the Sonos sound bar',
   'com.webos.app.hdmi3': 'HDMI 3', 'com.webos.app.hdmi4': 'HDMI 4, the PS5', 'com.webos.app.home': 'the home screen',
   'youtube.leanback.v4': 'YouTube', 'com.webos.app.livetv': 'Live TV' };
 let frames = [];          // { at, app, image (base64 JPEG) }, oldest first
+let benchFps = 0, framesCaptured = 0, benchMode = '';
 let frozen = null;        // { at, frames, described: Promise|null } while the overlay is up
 let framing = false;
 
@@ -92,6 +93,15 @@ let frontApp = '', prevFront = '', frontAt = 0, tvOn = true;
 function frontBeforeHome() {
   return frontApp === 'com.webos.app.home' && Date.now() - frontAt < 1500 ? prevFront : frontApp;
 }
+// What's on screen. Grok's own overlay is never it. Remembered across restarts (the overlay stays
+// loaded now, and LG may report only it until the next app switch).
+const FRONT_FILE = '/var/lib/grokvoice/front-app';
+function setFront(id) {
+  if (!id || id === OVERLAY_APP || id === frontApp) return;
+  prevFront = frontApp; frontApp = id; frontAt = Date.now();
+  try { fs.writeFileSync(FRONT_FILE, id); } catch (e) {}
+}
+try { frontApp = fs.readFileSync(FRONT_FILE, 'utf8').trim(); } catch (e) {}
 function followFront() {
   const t = spawn('luna-send', ['-i', 'luna://com.webos.applicationManager/getForegroundAppInfo', '{"subscribe":true}']);
   let buf = '';
@@ -101,7 +111,7 @@ function followFront() {
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i); buf = buf.slice(i + 1);
       const m = /"appId"\s*:\s*"([^"]*)"/.exec(line);
-      if (m && m[1] && m[1] !== OVERLAY_APP && m[1] !== frontApp) { prevFront = frontApp; frontApp = m[1]; frontAt = Date.now(); }
+      if (m && m[1]) setFront(m[1]);
     }
   });
   t.on('exit', () => setTimeout(followFront, 2000));
@@ -124,15 +134,15 @@ async function grabFrame() {
 }
 
 async function rollFrames() {
-  if (!frozen && !framing && settings().screen) {
+  if (!frozen && !framing && FRAME_EVERY_MS > 0 && settings().screen) {
     framing = true;
     try {
       const f = await grabFrame();
-      if (f && !frozen) { frames.push(f); if (frames.length > KEEP_FRAMES) frames.shift(); }
+      if (f && !frozen) { frames.push(f); framesCaptured++; if (frames.length > KEEP_FRAMES) frames.shift(); }
     } catch (e) {}
     framing = false;
   }
-  setTimeout(rollFrames, FRAME_EVERY_MS);
+  setTimeout(rollFrames, FRAME_EVERY_MS > 0 ? FRAME_EVERY_MS : 1000);
 }
 
 function freezeFrames() {
@@ -1202,6 +1212,11 @@ function followSyslog() {
         overlayVisible = false; duck(false); unfreezeFrames();
       }
       if (line.indexOf('NL_VSC') >= 0 && line.indexOf('"' + OVERLAY_APP + '"') >= 0 && line.indexOf('"visible":true') >= 0) overlayVisible = true;
+      // The compositor's own word on which full-screen app became visible.
+      if (line.indexOf('NL_VSC') >= 0 && line.indexOf('_WEBOS_WINDOW_TYPE_CARD') >= 0 && line.indexOf('"visible":true') >= 0) {
+        const m = /"app_id":"([^"]+)"/.exec(line);
+        if (m) setFront(m[1]);
+      }
     }
   });
   t.on('exit', () => { log('syslog follower ended; restarting'); setTimeout(followSyslog, 2000); });
@@ -1388,6 +1403,10 @@ http.createServer(async (req, res) => {
     }
     // Only the capture the page holds: not one a new button press has just started.
     // The overlay closed: sound back up, the frames roll again, and it loads hidden for next time.
+    // Benchmark hooks (tv/bench.js): the capture interval (0: off) and the overlay's drawn frame rate.
+    if (url === '/bench/frames') { FRAME_EVERY_MS = parseInt(new URL(req.url, 'http://x').searchParams.get('ms') || '1000', 10); res.writeHead(200, cors); return res.end(String(FRAME_EVERY_MS)); }
+    if (url === '/bench/fps') { const bq = new URL(req.url, 'http://x').searchParams; benchFps = parseFloat(bq.get('fps') || '0'); benchMode = bq.get('mode') || ''; res.writeHead(200, cors); return res.end('ok'); }
+    if (url === '/bench/stat') { res.writeHead(200, Object.assign({ 'Content-Type': 'application/json' }, cors)); return res.end(JSON.stringify({ fps: benchFps, mode: benchMode, frameMs: FRAME_EVERY_MS, captured: framesCaptured, frozen: !!frozen, framing, tvOn, front: frontApp, screen: settings().screen })); }
     if (url === '/log') { log('page:', (new URL(req.url, 'http://x').searchParams.get('m') || '').slice(0, 3000)); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/hidden') { overlayVisible = false; duck(false); unfreezeFrames(); log('overlay hidden (kept loaded)'); res.writeHead(200, cors); return res.end('ok'); }
     if (url === '/preload') { duck(false); unfreezeFrames(); preload(1500); res.writeHead(200, cors); return res.end('ok'); }
