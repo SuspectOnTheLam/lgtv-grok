@@ -327,3 +327,15 @@ bin/tvsh 'tail -20 /var/lib/tvweb/tvweb.log'
 - LG still loads the app in the background now and then; the Grok helper closes it whenever it
   runs without being on screen (checked every 2 minutes and on each launch in the system log).
 - The launcher leaves it and Live TV out of its tiles and Inputs menu (`launcher/config.js`).
+
+## "Hi LG" opens Grok
+
+- LG's own wake-word engine (`trigger_thinq`, always running) logs each detection as
+  `NL_FARVOICE_TRIGGER {..."type":"HiLG",..."pass":"true"}`. The helper opens Grok on it: no
+  listening of its own, no API calls until Grok is open.
+- Grok then listens through the TV's far-field mic: `voiceinput startStreaming
+  {"deviceType":"internal"}` gives LG's preprocessed (echo-cancelled) stream, **5 interleaved
+  16 kHz 16-bit channels** (found by playing a 1 kHz tone with `paplay` and reading the spectrum:
+  80,000 samples/s with images at fifths); channel 2 is kept as 16 kHz mono.
+- The mic button still uses the remote's mic. Its key code (428 on the MR23) is learned from the
+  first press and then read straight from `tv/remote-grab.py`, ~0.9 s sooner than LG's log.

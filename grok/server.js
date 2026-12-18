@@ -76,7 +76,8 @@ async function token() {
  */
 const SHOT = '/tmp/grok-frame.jpg';
 const VISION_MODEL = 'grok-4.20-0309-non-reasoning';
-let FRAME_EVERY_MS = 2000;   // every 2 s: ~6% of a core less than every second (tv/bench.js) const KEEP_FRAMES = 12, SEND_FRAMES = 8, MAX_FRAME_AGE_MS = 30000;
+let FRAME_EVERY_MS = 2000;   // every 2 s: ~6% of a core less than every second (tv/bench.js)
+const KEEP_FRAMES = 12, SEND_FRAMES = 8, MAX_FRAME_AGE_MS = 30000;
 const APP_NAMES = { 'com.webos.app.hdmi1': 'HDMI 1, the Apple TV', 'com.webos.app.hdmi2': 'HDMI 2, the Sonos sound bar',
   'com.webos.app.hdmi3': 'HDMI 3', 'com.webos.app.hdmi4': 'HDMI 4, the PS5', 'com.webos.app.home': 'the home screen',
   'youtube.leanback.v4': 'YouTube', 'com.webos.app.livetv': 'Live TV' };
@@ -653,24 +654,36 @@ function endCapture(c, why) {
   clearTimeout(c.unclaimed);
   if (c.sub) c.sub.kill();
   if (c.sock) c.sock.destroy();
-  luna(VOICE + '/stopStreaming', { deviceType: 'remote' });
+  luna(VOICE + '/stopStreaming', { deviceType: c.device || 'remote' });
   if (c.client && !c.client.writableEnded) c.client.end();
   log('mic stopped:', why, '(' + c.bytes + ' bytes)');
 }
 
-function startCapture(why) {
+// device: 'remote' (the Magic Remote's mic: 16 kHz mono) or 'internal' (the TV's far-field mic,
+// for "Hi LG": LG's preprocessed stream is 5 interleaved 16 kHz channels; channel 2 is kept).
+const FARFIELD_CHANNELS = 5, FARFIELD_KEEP = 2;
+function startCapture(why, device) {
   if (cap) endCapture(cap, 'replaced');
-  const c = cap = { chunks: [], bytes: 0, client: null, sub: null, sock: null, timer: null,
+  device = device || 'remote';
+  const c = cap = { chunks: [], bytes: 0, client: null, sub: null, sock: null, timer: null, device, rest: Buffer.alloc(0),
                     done: false, claimed: false, started: Date.now() };
   c.unclaimed = setTimeout(() => { if (!c.claimed) endCapture(c, 'nobody listened'); }, UNCLAIMED_MS);
-  log('mic start:', why);
-  luna(VOICE + '/stopStreaming', { deviceType: 'remote' }).then(() => attempt(c));
+  log('mic start:', why, device === 'internal' ? '(TV mic)' : '');
+  luna(VOICE + '/stopStreaming', { deviceType: device }).then(() => attempt(c));
   return c;
+}
+function farfieldToMono(c, d) {
+  const buf = c.rest.length ? Buffer.concat([c.rest, d]) : d;
+  const frame = FARFIELD_CHANNELS * 2, frames = Math.floor(buf.length / frame);
+  const out = Buffer.alloc(frames * 2);
+  for (let i = 0; i < frames; i++) out.writeInt16LE(buf.readInt16LE(i * frame + FARFIELD_KEEP * 2), i * 2);
+  c.rest = buf.subarray(frames * frame);
+  return out;
 }
 
 function attempt(c) {
   if (c.done) return;
-  const sub = c.sub = spawn('luna-send', ['-i', VOICE + '/startStreaming', JSON.stringify({ deviceType: 'remote', subscribe: true })]);
+  const sub = c.sub = spawn('luna-send', ['-i', VOICE + '/startStreaming', JSON.stringify({ deviceType: c.device, subscribe: true })]);
   let buf = '';
   sub.stdout.on('data', (d) => {
     buf += d;
@@ -699,6 +712,7 @@ function handle(c, r) {
     log('mic open after', Date.now() - c.started, 'ms');
     const sock = c.sock = net.connect(r.socketPath);
     sock.on('data', (d) => {
+      if (c.device === 'internal') d = farfieldToMono(c, d);
       c.bytes += d.length;
       if (c.client) c.client.write(d); else c.chunks.push(d);
     });
@@ -1206,7 +1220,7 @@ async function onMicPress(via) {
   if (now - lastPress < 600) return;
   if (via !== 'key' && now - keyPressAt < 2500) return;     // the log's copy of a press already handled
   lastPress = now;
-  startCapture('button');
+  startCapture(via === 'hilg' ? '"Hi LG"' : 'button', via === 'hilg' ? 'internal' : 'remote');
   if (!frozen) freezeFrames();
   const r = await luna('luna://com.webos.applicationManager/launch', { id: OVERLAY_APP });
   log('mic button: overlay', r.returnValue === false ? 'failed: ' + r.errorText : 'opened');
@@ -1215,13 +1229,17 @@ async function onMicPress(via) {
 // LG Channels: LG keeps it loaded in the background (memory the TV is short of). Closed whenever
 // it runs without being on screen; opening it yourself still works.
 const UNWANTED = ['com.webos.app.lgchannels'];
+const closedAt = {}, leaveUntil = {};
 async function closeUnwanted() {
   const r = await luna('luna://com.webos.applicationManager/running', {});
   for (const a of (r.running || [])) {
-    if (UNWANTED.includes(a.id) && frontApp !== a.id) {
-      await luna('luna://com.webos.applicationManager/closeByAppId', { id: a.id });
-      log('closed in the background:', a.id);
-    }
+    if (!UNWANTED.includes(a.id) || frontApp === a.id || Date.now() < (leaveUntil[a.id] || 0)) continue;
+    // LG relaunching it straight away: closing again would only start a fight (each launch costs
+    // more than leaving it). Leave it for an hour.
+    if (Date.now() - (closedAt[a.id] || 0) < 60000) { leaveUntil[a.id] = Date.now() + 3600000; log('LG keeps relaunching', a.id + '; left alone for an hour'); continue; }
+    closedAt[a.id] = Date.now();
+    await luna('luna://com.webos.applicationManager/closeByAppId', { id: a.id });
+    log('closed in the background:', a.id);
   }
 }
 setInterval(() => closeUnwanted().catch(() => {}), 120000);
@@ -1250,6 +1268,8 @@ function followSyslog() {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
       if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_VOICE"') >= 0) { learnMicKey(line); onMicPress('log'); }
+      // "Hi LG", heard by LG's own wake-word engine (no extra listening): Grok, through the TV's mic.
+      if (line.indexOf('NL_FARVOICE_TRIGGER') >= 0 && /"pass":"true"/.test(line) && !overlayVisible) onMicPress('hilg');
       if (line.indexOf('NL_POWER_STATE') >= 0 && /"new":"Active"/.test(line) && atvConfig())
         setTimeout(() => { atvUserAt = 0; ensureAtvUser('the TV turned on'); }, 5000);
       if (line.indexOf('NL_APP_LAUNCH') >= 0 && UNWANTED.some((id) => line.indexOf('"' + id + '"') >= 0))
