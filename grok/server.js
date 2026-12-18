@@ -811,13 +811,13 @@ const clock = (t) => { t = Math.round(t || 0); const h = Math.floor(t / 3600), m
 // profile is picked. One look at the screen: if it's a picker, read the names in order, go to the
 // far left, step right to the profile and select it; then look again.
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-async function screenJson(question) {
+async function screenJson(question, maxTokens) {
   const shot = await grabFrame();
   if (!shot) return null;
   const key = fs.readFileSync(KEY_FILE, 'utf8').trim();
   const r = await fetch('https://api.x.ai/v1/chat/completions', {
     method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: VISION_MODEL, max_tokens: 200, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: [
+    body: JSON.stringify({ model: VISION_MODEL, max_tokens: maxTokens || 200, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: [
       { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + shot.image, detail: 'high' } },
       { type: 'text', text: question }] }] })
   });
@@ -846,6 +846,60 @@ async function pickProfile(name) {
   return { picker: true, error: 'the profile picker is still on screen' };
 }
 
+// Navigating the Apple TV by itself: look, decide, press, look again, until the goal is reached.
+// The voice model hands over a goal; this loop does the steps (fast, and never blind between them).
+const NAV_KEYS = { up: 'up', down: 'down', left: 'left', right: 'right', select: 'select', back: 'menu',
+                   home: 'home', play_pause: 'playpause' };
+ATV.nav = null;     // { goal, step, thought } while navigating (the overlay shows the thought)
+async function navigate(goal, maxSteps) {
+  maxSteps = Math.max(1, Math.min(25, maxSteps || 16));
+  const history = [];
+  let waits = 0, typed = null;
+  ATV.nav = { goal, step: 0, thought: 'Looking at the screen' };
+  try {
+    ATV.navAbort = false;
+    for (let step = 1; step <= maxSteps; step++) {
+      if (ATV.navAbort) return { done: false, stopped: 'the user pressed Home' };
+      ATV.nav.step = step;
+      const v = await screenJson(
+        'You are operating an Apple TV with its remote, one screen at a time. Goal: ' + JSON.stringify(goal) + '.\n' +
+        'Ignore any voice-assistant overlay drawn on top (a glowing orb, captions, a colored glow around the edges).\n' +
+        'On tvOS the selected (focused) item is the one that is enlarged, lifted, brighter, outlined or highlighted; ' +
+        'exactly one thing is focused in a menu. Say what is focused before choosing keys.\n' +
+        'If an ad, a loading or buffering screen, a "starting soon" countdown or a video intro is playing, wait (do not press). ' +
+        'If a "Skip" or "Skip Ad" button is focused or showing, you may select it. If a profile picker ("Who\'s watching?") ' +
+        'shows, pick the profile named ' + JSON.stringify(settings().appProfile || 'Wilson') + '.\n' +
+        'If an on-screen keyboard or search field is open and you need to enter text, use "type" (the text replaces what is in the field).\n' +
+        'Previous steps (oldest first): ' + (history.length ? JSON.stringify(history.slice(-8)) : 'none') + '. Do not repeat keys that did not change anything.\n' +
+        'Reply as JSON: {"screen": "what this screen is, briefly", "focused": "the focused item", "done": true if the goal is ' +
+        'reached, "wait": true to wait for an ad or loading, "type": "text to type, or empty", "keys": [up to 6 keys from up, ' +
+        'down, left, right, select, back, home, play_pause, in order], "thought": "one short sentence on what you are doing ' +
+        'next and why", "stuck": true if the goal cannot be reached from here}.', 400);
+      if (!v) throw new Error('couldn\u2019t see the screen');
+      ATV.nav.thought = v.thought || v.screen || '';
+      log('navigate', step + ':', (v.screen || '') + ' | focused: ' + (v.focused || '-') + ' | ' + (v.done ? 'DONE' : v.wait ? 'wait' : v.type ? 'type "' + v.type + '"' : (v.keys || []).join(' ')));
+      if (v.done) return { done: true, steps: step, screen: v.screen, focused: v.focused };
+      if (v.stuck) return { done: false, stuck: true, steps: step, screen: v.screen, focused: v.focused, why: v.thought };
+      if (v.wait) {
+        if (++waits > 10) return { done: false, steps: step, screen: v.screen, why: 'still waiting (an ad or loading) after a while' };
+        history.push({ screen: v.screen, waited: true });
+        step--; await wait(3000); continue;       // waiting doesn't use up steps
+      }
+      if (v.type && v.type !== typed) {
+        const t = await withAtv((x) => x.text('set', v.type));
+        if (t === null) history.push({ screen: v.screen, focused: v.focused, typed: v.type, result: 'no text field was open' });
+        else { typed = v.type; history.push({ screen: v.screen, focused: v.focused, typed: v.type }); await wait(1200); continue; }
+      }
+      const keys = (Array.isArray(v.keys) ? v.keys : []).map((k) => NAV_KEYS[String(k).toLowerCase().replace(/[^a-z_]/g, '')]).filter(Boolean).slice(0, 6);
+      history.push({ screen: v.screen, focused: v.focused, keys: keys.length ? keys : 'none' });
+      if (!keys.length) { await wait(1000); continue; }
+      for (const k of keys) { await withAtv((x) => x.button(k)); await wait(k === 'select' || k === 'menu' || k === 'home' ? 700 : 220); }
+      await wait(900);                            // let the screen settle before looking again
+    }
+    return { done: false, steps: maxSteps, why: 'ran out of steps', last: history[history.length - 1] };
+  } finally { ATV.nav = null; }
+}
+
 // Grok's apple_tv tool.
 async function appleTv(a) {
   const act = a.action;
@@ -870,7 +924,21 @@ async function appleTv(a) {
       if (a.show && np.title) out.card = true;
       return out;
     }
+    case 'navigate': {
+      if (!a.goal) throw new Error('goal needed');
+      await atvToFront();
+      return navigate(a.goal, a.max_steps);
+    }
     case 'press': {
+      if (Array.isArray(a.keys) && a.keys.length) {           // several presses in one go
+        await atvToFront();
+        for (const k of a.keys.slice(0, 20)) {
+          const key = NAV_KEYS[String(k).toLowerCase().replace(/[^a-z_]/g, '')];
+          if (!key) throw new Error('no such key: ' + k);
+          await withAtv((x) => x.button(key)); await wait(key === 'select' || key === 'menu' ? 600 : 200);
+        }
+        return { ok: true, pressed: a.keys.length };
+      }
       const b = String(a.button || '').toLowerCase().replace(/[^a-z]/g, '');
       const MAP = { back: 'menu', ok: 'select', enter: 'select', playpause: 'playpause', tv: 'home', controlcenter: 'home' };
       const button = MAP[b] || b;
@@ -1073,6 +1141,16 @@ async function onMicPress() {
   log('mic button: overlay', r.returnValue === false ? 'failed: ' + r.errorText : 'opened');
 }
 
+// Home closes Grok (and stops anything it is doing on the Apple TV).
+let overlayVisible = false;
+function dismissGrok(why) {
+  if (ATV.nav) ATV.navAbort = true;
+  if (!overlayVisible) return;
+  overlayVisible = false;
+  log('grok dismissed:', why);
+  luna('luna://com.webos.applicationManager/closeByAppId', { id: OVERLAY_APP }).then(() => preload(1200));
+}
+
 function followSyslog() {
   const t = spawn('tail', ['-F', '-n', '0', SYSLOG]);
   let buf = '';
@@ -1083,14 +1161,15 @@ function followSyslog() {
       const line = buf.slice(0, i);
       buf = buf.slice(i + 1);
       if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_VOICE"') >= 0) onMicPress();
-      if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_HOME"') >= 0) homeEvent(line, 'key');
+      if (line.indexOf('NL_BUTTON_CLICK') >= 0 && line.indexOf('"KEY_HOME"') >= 0) { dismissGrok('home'); homeEvent(line, 'key'); }
       // Not every press is logged as a button: LG's key handler launching Home is a press too.
       if (line.indexOf('NL_APP_LAUNCH_BEGIN') >= 0 && line.indexOf('"com.webos.app.home"') >= 0 &&
           line.indexOf('starfish.keyfilters') >= 0) homeEvent(line, 'launch');
       // The overlay went away (however it closed): the sound comes back, the frames roll again.
       if (line.indexOf('NL_VSC') >= 0 && line.indexOf('"' + OVERLAY_APP + '"') >= 0 && line.indexOf('"visible":false') >= 0) {
-        duck(false); unfreezeFrames();
+        overlayVisible = false; duck(false); unfreezeFrames();
       }
+      if (line.indexOf('NL_VSC') >= 0 && line.indexOf('"' + OVERLAY_APP + '"') >= 0 && line.indexOf('"visible":true') >= 0) overlayVisible = true;
     }
   });
   t.on('exit', () => { log('syslog follower ended; restarting'); setTimeout(followSyslog, 2000); });
@@ -1185,6 +1264,7 @@ http.createServer(async (req, res) => {
           const name = atvPairing.dev.name; atvPairing = null;
           return json({ paired: name });
         }
+        if (url === '/atv/press' && (q.get('button') || 'home') === 'home') dismissGrok('home');
         if (url === '/atv/press') { await atvPress(q.get('button') || 'home', parseInt(q.get('times') || '1', 10), parseInt(q.get('hold') || '0', 10)); return json({ ok: true }); }
         if (url === '/atv/status') {
           const r = atvConfig() ? atvRemote() : null;
@@ -1199,6 +1279,7 @@ http.createServer(async (req, res) => {
           return res.end(img);
         }
         if (url === '/atv/apps') return json({ apps: await atvApps() });
+        if (url === '/atv/nav') return json(ATV.nav || {});
         if (url === '/atv/repair') {      // pair again by itself (the code is read off the screen)
           try {
             const a = atvConfig();

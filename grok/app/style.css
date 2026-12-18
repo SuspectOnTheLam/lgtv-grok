@@ -301,3 +301,7 @@ body.agent #agent { opacity: 1; transition: opacity 0.7s cubic-bezier(0.2, 0, 0,
 body.agent #agent .wide { animation-play-state: running; }
 @keyframes agent-turn { to { transform: rotate(360deg); } }
 @keyframes agent-breathe { 0%, 100% { opacity: 0.62; } 50% { opacity: 0.95; } }
+
+/* The navigate loop's current thought, under the orb: a sentence, not a label */
+#status.thought { text-transform: none; letter-spacing: 0.01em; font-size: 19px; color: rgba(255,255,255,0.78);
+  max-width: 900px; margin: 0 auto; transition: opacity 0.4s ease; }

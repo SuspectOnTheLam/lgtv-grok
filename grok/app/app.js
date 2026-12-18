@@ -31,17 +31,18 @@
     'the gist out loud. When something is easier to see than to hear (a list, a schedule, scores, a recipe, ' +
     'a comparison), call show_card to put it on screen and keep the spoken answer brief. Use web_search and ' +
     'x_search for news, facts and anything recent. ' +
-    'The Apple TV (HDMI 1) is connected to you directly: use apple_tv for anything on it. now_playing gives the ' +
-    'exact app, title, show, season and episode, position, length and time left: prefer it to look_at_screen ' +
-    'for what is playing on the Apple TV (set show to put it on screen as a card when the user asks what is on). ' +
-    'open_app opens an Apple TV app by name (Netflix, Disney+, CBC Gem and so on); play, pause, skip (seconds, ' +
-    'negative to go back), seek (to a position in seconds), next and previous control playback; type_text ' +
-    'types into a search box that is open on the Apple TV (open the app\'s search first: press buttons, or ' +
-    'look_at_screen to find it); press presses its remote buttons (home, back, select, arrows, play_pause, ' +
-    'pageup, pagedown), times 2 for a double press, hold for a long press; switch_profile changes the user; ' +
-    'wake and sleep turn it on and off. open_app and open_url get past an app\'s "Who\'s watching?" profile ' +
-    'screen by themselves; if you still see one, call pick_profile (the user\'s usual profile unless they name another). To play something specific: open_app, find the search, type_text, then ' +
-    'select it, checking the screen with look_at_screen as you go. These open the Apple TV on screen by themselves.';
+    'The Apple TV (HDMI 1) is connected to you directly: use apple_tv for anything on it. To get somewhere or do ' +
+    'something on its screen (find a show, play an episode, get past an ad, open a menu, change a setting), call ' +
+    'apple_tv navigate with the goal in plain words: it looks at the screen, sees what is selected and presses ' +
+    'up, down, left, right, select, back and home by itself until the goal is reached, waiting out ads and loading. ' +
+    'Give it one clear goal per call; if it reports stuck, look_at_screen and try a different goal. Open the app first ' +
+    'with open_app (it gets past "Who\'s watching?" by itself), then navigate. press is for a quick single button or a ' +
+    'known list of keys. now_playing gives the exact app, title, show, season, episode, position and time left: prefer ' +
+    'it to look_at_screen for what is playing (show: true puts it on screen as a card). play, pause, skip (seconds, ' +
+    'negative goes back) and seek (a position in seconds) control playback; type_text types into an open search box; ' +
+    'switch_profile changes the Apple TV user; wake and sleep turn it on and off. These bring the Apple TV on screen ' +
+    'by themselves. While you work through steps, do not announce each action: say at most a few words about what ' +
+    'you are thinking when it helps, then the result.';
   function fn(name, description, properties) {
     return { type: 'function', name: name, description: description, parameters: { type: 'object', properties: properties || {} } };
   }
@@ -75,9 +76,13 @@
        { name: { type: 'string', description: 'The input, e.g. "Apple TV" or "HDMI 4".' } }),
     fn('apple_tv', 'The Apple TV on HDMI 1, controlled and read directly: what is playing, its apps, playback, ' +
        'typing into its search boxes, its buttons, profiles and power.',
-       { action: { type: 'string', enum: ['status', 'now_playing', 'open_app', 'apps', 'open_url', 'play', 'pause',
+       { action: { type: 'string', enum: ['navigate', 'status', 'now_playing', 'open_app', 'apps', 'open_url', 'play', 'pause',
            'play_pause', 'stop', 'next', 'previous', 'skip', 'seek', 'press', 'type_text', 'append_text', 'clear_text',
            'read_text', 'swipe', 'volume', 'profiles', 'switch_profile', 'pick_profile', 'wake', 'sleep', 'captions'] },
+         goal: { type: 'string', description: 'navigate: what to get done on screen, e.g. "play season 2 episode 3 of The Bear" or "get past the ad and start the show".' },
+         max_steps: { type: 'integer', description: 'navigate: most steps to take (default 16).' },
+         keys: { type: 'array', items: { type: 'string', enum: ['up', 'down', 'left', 'right', 'select', 'back', 'home', 'play_pause'] },
+                 description: 'press: several keys in order, when the way is already known.' },
          name: { type: 'string', description: 'open_app: the app; switch_profile: the Apple TV user; pick_profile: the app profile (default: the usual one).' },
          url: { type: 'string', description: 'open_url: a link or app URL to open on the Apple TV.' },
          button: { type: 'string', enum: ['home', 'back', 'select', 'up', 'down', 'left', 'right', 'play_pause',
@@ -132,6 +137,7 @@
     state = s;
     STATES.forEach(function (x) { body.classList.toggle(x, x === s); });
     body.classList.add('shown');
+    statusEl.classList.remove('thought');
     statusEl.textContent = label !== undefined && label !== null ? label : LABELS[s];
     clearTimeout(idleTimer);
     if (pinned) return;                // a card kept on screen: stays until Back
@@ -316,7 +322,15 @@
     clearTimeout(thinkTimer);
     setState('thinking', name === 'look_at_screen' ? 'Looking' : name === 'get_weather' ? 'Checking the weather' :
              name === 'apple_tv' ? 'Apple TV' : 'Working');
-    var done;
+    var done, navPoll = null;
+    if (name === 'apple_tv' && args.action === 'navigate') {
+      // Show what it's thinking as it goes (the helper's loop updates it each step).
+      navPoll = setInterval(function () {
+        fetch(HELPER + '/atv/nav').then(function (r) { return r.json(); }).then(function (n) {
+          if (n && n.thought && state === 'thinking') { statusEl.classList.add('thought'); statusEl.textContent = n.thought; }
+        }).catch(function () {});
+      }, 700);
+    }
     if (name === 'look_at_screen') {
       done = fetch(HELPER + '/screen/describe' + (args.question ? '?q=' + encodeURIComponent(args.question) : ''))
         .then(function (r) { return r.ok ? r.json() : r.text().then(function (t) { throw new Error(t); }); })
@@ -335,6 +349,7 @@
         });
     }
     done.catch(function (err) { return 'Failed: ' + (err.message || err); }).then(function (out) {
+      if (navPoll) { clearInterval(navPoll); statusEl.classList.remove('thought'); }
       send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: String(out) } });
       toolsPending--;
       if (!toolsPending && !responding) answerTools();
