@@ -319,3 +319,11 @@ bin/tvsh 'tail -20 /var/lib/tvweb/tvweb.log'
 - **No app-over-app picture-in-picture.** webOS shows only one app at a time. LG's Multi View
   (`com.webos.app.multiviewsettings`) pairs an app with an input, Live TV or screen share, not
   with another app.
+
+## LG Channels, off
+
+- LG's own switch: `option.channelplus` set to `off` (`setSystemSettings`), the same as turning LG
+  Channels off in LG's menu. Back on: set it to `on`.
+- LG still loads the app in the background now and then; the Grok helper closes it whenever it
+  runs without being on screen (checked every 2 minutes and on each launch in the system log).
+- The launcher leaves it and Live TV out of its tiles and Inputs menu (`launcher/config.js`).

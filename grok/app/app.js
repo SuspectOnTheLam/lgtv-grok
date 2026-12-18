@@ -72,7 +72,7 @@
          change: { type: 'integer', description: 'Turn the volume up (positive) or down (negative) by this much.' },
          mute: { type: 'boolean', description: 'Mute (true) or unmute (false).' } }),
     fn('open_app', 'Open an app on the TV, such as YouTube. An app the TV doesn\'t have opens on the Apple TV instead, by itself.', { name: { type: 'string', description: 'The app\'s name.' } }),
-    fn('switch_input', 'Switch the TV to an input: Apple TV (HDMI 1), PS5 (HDMI 4), HDMI 3, Sonos (HDMI 2), or Live TV.',
+    fn('switch_input', 'Switch the TV to an input: Apple TV (HDMI 1), PS5 (HDMI 4), HDMI 3 or Sonos (HDMI 2).',
        { name: { type: 'string', description: 'The input, e.g. "Apple TV" or "HDMI 4".' } }),
     fn('apple_tv', 'The Apple TV on HDMI 1, controlled and read directly: what is playing, its apps, playback, ' +
        'typing into its search boxes, its buttons, profiles and power.',
