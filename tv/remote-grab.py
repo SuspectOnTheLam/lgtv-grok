@@ -10,7 +10,7 @@ it as a uinput device with the same name, id and capabilities, forwarding every 
 The grab ends when this process exits (the kernel releases it), so LG gets the remote back at once.
   remote-grab.py [seconds]      run for that long (a test), or until killed
 """
-import fcntl, os, select, struct, sys, time, json, urllib.request
+import fcntl, os, select, struct, sys, time, json, urllib.request, threading
 
 DEV_NAME = 'LGE M-RCU - Builtin [0]'      # found by name: the event number can change between boots
 HOME = 773
@@ -80,6 +80,23 @@ def atv_home(times):
         print('apple tv home failed:', e, flush=True)
 
 
+# What's in front, kept fresh in the background (motion comes too often to ask each time).
+FRONT = {'app': ''}
+NO_POINTER = '/var/lib/grokvoice/pointer-on-hdmi'   # this file: keep the pointer on HDMI inputs
+def watch_front():
+    while True:
+        try:
+            with urllib.request.urlopen(HELPER, timeout=1) as r:
+                FRONT['app'] = json.load(r).get('front') or ''
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+
+def pointer_off():
+    return FRONT['app'].startswith('com.webos.app.hdmi') and not os.path.exists(NO_POINTER)
+
+
 def front_is_appletv():
     try:
         with urllib.request.urlopen(HELPER, timeout=0.3) as r:
@@ -116,6 +133,7 @@ def main():
     quiet_until = 0           # pointer movement dropped until then
     dropped = {}
     open(ACTIVE, 'w').write(str(os.getpid()))
+    threading.Thread(target=watch_front, daemon=True).start()
     end = time.time() + run_for if run_for else None
     try:
         while end is None or time.time() < end:
@@ -156,6 +174,10 @@ def main():
                 # LG's pointer up on its own, with no Home press to put it away again.
                 if now < quiet_until and (typ in (EV_REL, EV_ABS) or (typ == EV_KEY and code in QUIET_KEYS)):
                     dropped[(typ, code)] = dropped.get((typ, code), 0) + 1
+                    continue
+                # On HDMI inputs: no pointer. Its movement (and 1198) never reach LG; the wheel and
+                # every button still do.
+                if pointer_off() and ((typ == EV_REL and code in (0, 1)) or typ == EV_ABS or (typ == EV_KEY and code in QUIET_KEYS)):
                     continue
                 if dropped and now >= quiet_until:
                     print('held back with Home:', ', '.join('type %d code %d x%d' % (t, c, n) for (t, c), n in dropped.items()), flush=True)
