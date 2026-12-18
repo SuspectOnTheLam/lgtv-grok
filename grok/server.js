@@ -249,7 +249,8 @@ async function duck(on) {
 const SETTINGS_FILE = '/var/lib/grokvoice/settings.json';
 const PREVIEW_DIR = '/var/lib/grokvoice/previews';
 const PHONE_PORT = 8793;
-const DEFAULTS = { voice: 'eve', style: 'orb', textSize: 'medium', duck: 8, closeAfter: 5, screen: true, voiceLevel: 1 };
+const DEFAULTS = { voice: 'eve', style: 'orb', textSize: 'medium', duck: 8, closeAfter: 5, screen: true, voiceLevel: 1,
+                   appProfile: 'Wilson' };   // picked for Grok on an app's "Who's watching?" screen
 const CHOICES = { style: ['orb', 'glow'], textSize: ['small', 'medium', 'large'], duck: [100, 40, 20, 8, 0],
                   closeAfter: [3, 5, 10, 20], voiceLevel: [0.6, 1, 1.5] };
 
@@ -265,6 +266,7 @@ function saveSettings(patch) {
     const v = patch[k];
     if (k === 'voice' && typeof v === 'string' && /^[a-z0-9_-]{2,40}$/.test(v)) st.voice = v;
     else if (k === 'screen') st.screen = !!v;
+    else if (k === 'appProfile' && typeof v === 'string' && v.trim().length <= 40) st.appProfile = v.trim();
     else if (CHOICES[k] && CHOICES[k].indexOf(v) >= 0) st[k] = v;
   }
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(st, null, 2));
@@ -573,7 +575,14 @@ async function runTool(name, a) {
     }
     case 'open_app': {
       const app = fuzzy(await launchPoints(), a.name, 'title');
-      if (!app) throw new Error('no app called ' + a.name);
+      if (!app) {
+        // Not on the TV: open it on the Apple TV, if it has it.
+        if (atvConfig()) {
+          const out = await appleTv({ action: 'open_app', name: a.name }).catch((e) => ({ error: e.message }));
+          if (out.ok) return Object.assign({ on: 'Apple TV (not installed on the TV itself)' }, out);
+        }
+        throw new Error('no app called ' + a.name + ' on the TV or the Apple TV');
+      }
       const r = await luna('luna://com.webos.applicationManager/launch', { id: app.id });
       if (r.returnValue === false) throw new Error(r.errorText || 'could not open it');
       return { opened: app.title };
@@ -798,6 +807,45 @@ function nowPlaying() {
 const clock = (t) => { t = Math.round(t || 0); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, sec = t % 60;
   return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0'); };
 
+// An app's "Who's watching?" screen (Netflix, Disney+, Prime...): nothing Grok does lands until a
+// profile is picked. One look at the screen: if it's a picker, read the names in order, go to the
+// far left, step right to the profile and select it; then look again.
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+async function screenJson(question) {
+  const shot = await grabFrame();
+  if (!shot) return null;
+  const key = fs.readFileSync(KEY_FILE, 'utf8').trim();
+  const r = await fetch('https://api.x.ai/v1/chat/completions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: VISION_MODEL, max_tokens: 200, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: [
+      { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,' + shot.image, detail: 'high' } },
+      { type: 'text', text: question }] }] })
+  });
+  const d = await r.json().catch(() => ({}));
+  try { return JSON.parse(d.choices[0].message.content); } catch (e) { return null; }
+}
+async function pickProfile(name) {
+  name = name || settings().appProfile || 'Wilson';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const v = await screenJson('Is this TV screen a profile picker ("Who\'s watching?", choose a profile) in a streaming app ' +
+      'or on the Apple TV? Reply as JSON: {"picker": true or false, "profiles": [the profile names in on-screen order, ' +
+      'left to right, leaving out buttons like Add Profile, Edit or Kids]}.');
+    if (!v || !v.picker || !Array.isArray(v.profiles) || !v.profiles.length) {
+      return attempt ? { picked: name } : { picker: false };
+    }
+    const idx = v.profiles.findIndex((p) => norm(p) === norm(name));
+    const i = idx >= 0 ? idx : v.profiles.findIndex((p) => norm(p).startsWith(norm(name)));
+    if (i < 0) return { picker: true, profiles: v.profiles, error: 'no profile called ' + name };
+    log('profile picker:', v.profiles.join(', '), '-> ' + v.profiles[i]);
+    for (let k = 0; k < v.profiles.length + 1; k++) { await atvPress('left'); await wait(120); }
+    for (let k = 0; k < i; k++) { await atvPress('right'); await wait(160); }
+    await wait(250);
+    await atvPress('select');
+    await wait(2500);
+  }
+  return { picker: true, error: 'the profile picker is still on screen' };
+}
+
 // Grok's apple_tv tool.
 async function appleTv(a) {
   const act = a.action;
@@ -840,13 +888,18 @@ async function appleTv(a) {
       if (!app) return { error: 'no app called ' + a.name + ' on the Apple TV', apps: (await atvApps()).map((x) => x.name) };
       await atvToFront();
       await withAtv((x) => x.launch(app.id));
-      return { ok: true, opened: app.name };
+      await wait(3500);                         // the app's first screen, then any profile picker
+      const prof = await pickProfile().catch(() => ({}));
+      return Object.assign({ ok: true, opened: app.name }, prof.picked ? { profile_picked: prof.picked } : {},
+                           prof.error ? { profile_picker: prof.error, profiles: prof.profiles } : {});
     }
     case 'open_url': {
       if (!a.url) throw new Error('url needed');
       await atvToFront();
       await withAtv((x) => x.launch(a.url));
-      return { ok: true };
+      await wait(3500);
+      const prof = await pickProfile().catch(() => ({}));
+      return Object.assign({ ok: true }, prof.picked ? { profile_picked: prof.picked } : {}, prof.error ? { profile_picker: prof.error } : {});
     }
     case 'play': await play('play', (x) => x.mcc('play')); return { ok: true };
     case 'pause': await play('pause', (x) => x.mcc('pause')); return { ok: true };
@@ -887,6 +940,10 @@ async function appleTv(a) {
       await atvToFront();
       await withAtv((x) => x.swipe(d[0], d[1], d[2], d[3], 250));
       return { ok: true };
+    }
+    case 'pick_profile': {
+      await atvToFront();
+      return pickProfile(a.name);
     }
     case 'profiles': return { profiles: (await withAtv((x) => x.accounts())).map((x) => x.name) };
     case 'switch_profile': {

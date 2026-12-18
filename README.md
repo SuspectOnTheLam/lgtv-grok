@@ -226,7 +226,10 @@ All of it is ported from [pyatv](https://github.com/postlund/pyatv) to node's ow
   progress bar), open_app (by name, fuzzy), apps, open_url, play, pause, play_pause, stop, next,
   previous, skip, seek, press, type_text / append_text / clear_text / read_text, swipe, volume,
   profiles, switch_profile, wake, sleep. Anything that changes the Apple TV's screen wakes it and
-  switches the TV to HDMI 1 first.
+  switches the TV to HDMI 1 first. After opening an app (or a URL) it looks at the screen once:
+  an app's "Who's watching?" picker is read (names in order), and the profile in the `appProfile`
+  setting (default "Wilson") is picked with left/right/select; `pick_profile` does it on demand.
+  The TV's own `open_app` falls back to the Apple TV for an app the TV doesn't have.
 - **HTTP** (127.0.0.1:8791): `/atv/status`, `/atv/artwork` (JPEG), `/atv/apps`,
   `/atv/tool?action=…&…` (the tool, from a shell), `/atv/press?button=…&times=&hold=`,
   `/atv/repair` (pair again by itself), `/atv/discover`, `/atv/pair/start?name=…` then

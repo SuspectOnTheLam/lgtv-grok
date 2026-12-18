@@ -39,7 +39,8 @@
     'types into a search box that is open on the Apple TV (open the app\'s search first: press buttons, or ' +
     'look_at_screen to find it); press presses its remote buttons (home, back, select, arrows, play_pause, ' +
     'pageup, pagedown), times 2 for a double press, hold for a long press; switch_profile changes the user; ' +
-    'wake and sleep turn it on and off. To play something specific: open_app, find the search, type_text, then ' +
+    'wake and sleep turn it on and off. open_app and open_url get past an app\'s "Who\'s watching?" profile ' +
+    'screen by themselves; if you still see one, call pick_profile (the user\'s usual profile unless they name another). To play something specific: open_app, find the search, type_text, then ' +
     'select it, checking the screen with look_at_screen as you go. These open the Apple TV on screen by themselves.';
   function fn(name, description, properties) {
     return { type: 'function', name: name, description: description, parameters: { type: 'object', properties: properties || {} } };
@@ -69,15 +70,15 @@
        { level: { type: 'integer', description: 'Set the volume to this level.' },
          change: { type: 'integer', description: 'Turn the volume up (positive) or down (negative) by this much.' },
          mute: { type: 'boolean', description: 'Mute (true) or unmute (false).' } }),
-    fn('open_app', 'Open an app on the TV, such as YouTube.', { name: { type: 'string', description: 'The app\'s name.' } }),
+    fn('open_app', 'Open an app on the TV, such as YouTube. An app the TV doesn\'t have opens on the Apple TV instead, by itself.', { name: { type: 'string', description: 'The app\'s name.' } }),
     fn('switch_input', 'Switch the TV to an input: Apple TV (HDMI 1), PS5 (HDMI 4), HDMI 3, Sonos (HDMI 2), or Live TV.',
        { name: { type: 'string', description: 'The input, e.g. "Apple TV" or "HDMI 4".' } }),
     fn('apple_tv', 'The Apple TV on HDMI 1, controlled and read directly: what is playing, its apps, playback, ' +
        'typing into its search boxes, its buttons, profiles and power.',
        { action: { type: 'string', enum: ['status', 'now_playing', 'open_app', 'apps', 'open_url', 'play', 'pause',
            'play_pause', 'stop', 'next', 'previous', 'skip', 'seek', 'press', 'type_text', 'append_text', 'clear_text',
-           'read_text', 'swipe', 'volume', 'profiles', 'switch_profile', 'wake', 'sleep', 'captions'] },
-         name: { type: 'string', description: 'open_app: the app; switch_profile: the person.' },
+           'read_text', 'swipe', 'volume', 'profiles', 'switch_profile', 'pick_profile', 'wake', 'sleep', 'captions'] },
+         name: { type: 'string', description: 'open_app: the app; switch_profile: the Apple TV user; pick_profile: the app profile (default: the usual one).' },
          url: { type: 'string', description: 'open_url: a link or app URL to open on the Apple TV.' },
          button: { type: 'string', enum: ['home', 'back', 'select', 'up', 'down', 'left', 'right', 'play_pause',
            'pageup', 'pagedown', 'siri', 'screensaver', 'control_center'] },
