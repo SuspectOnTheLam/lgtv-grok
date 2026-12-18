@@ -11,7 +11,7 @@ trap 'rm -rf "$TMP"' EXIT
 tar czf "$TMP/grok-app.tgz" -C grok/app --exclude appinfo.json --exclude icon.png --exclude largeIcon.png .
 "$BIN/tv-push" "$TMP/grok-app.tgz" /tmp/grok-app.tgz >/dev/null
 "$BIN/tv-push" grok/server.js /var/lib/grokvoice/server.js >/dev/null
-"$BIN/tv-push" grok/appletv.js /var/lib/grokvoice/appletv.js >/dev/null
+for f in appletv bplist protobuf airplay; do "$BIN/tv-push" grok/$f.js /var/lib/grokvoice/$f.js >/dev/null; done
 "$BIN/tv-push" grok/61-grokvoice /var/lib/webosbrew/init.d/61-grokvoice >/dev/null
 "$BIN/tvsh" '
 D=/var/lib/grokvoice/overlay; A=/usr/palm/applications/com.webos.app.adoverlayex

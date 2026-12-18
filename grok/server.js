@@ -586,6 +586,7 @@ async function runTool(name, a) {
       await luna('luna://com.webos.applicationManager/launch', { id: inp.id });
       return { switched_to: inp.title };
     }
+    case 'apple_tv': return appleTv(a);
     case 'tv_power': {
       // luna() never throws: check LG's answer, or Grok is told it worked when it didn't.
       let r;
@@ -695,26 +696,212 @@ function serveMic(req, res) {
 
 // ---- the Apple TV --------------------------------------------------------------------------
 let atvPairing = null;
-async function atvPress(button, times) {
-  times = Math.max(1, Math.min(3, times || 1));
-  const a = JSON.parse(fs.readFileSync(ATV_FILE, 'utf8'));
-  try { await appletv.hid(a.device, a.creds, button, 0, times); }
+const airplay = require('./airplay');
+
+// The Apple TV, kept connected: Companion (buttons, apps, typing, profiles, power) and an AirPlay
+// remote-control session (what's playing). Both use the one pairing in ATV_FILE; each reconnects
+// by itself, backing off while the Apple TV is away.
+const ATV = { remote: null, key: '', air: null, airTimer: null, airBackoff: 5000, np: null, apps: null, appsAt: 0, remoteTimer: null, remoteBackoff: 5000 };
+function atvConfig() { try { return JSON.parse(fs.readFileSync(ATV_FILE, 'utf8')); } catch (e) { return null; } }
+function atvRemote() {
+  const a = atvConfig();
+  if (!a) throw new Error('the Apple TV isn\u2019t paired');
+  const key = a.device.host + ':' + a.device.port + ':' + a.creds.clientId;
+  if (!ATV.remote || ATV.key !== key) {
+    if (ATV.remote) ATV.remote.close();
+    ATV.key = key;
+    ATV.remote = new appletv.Remote(a.device, a.creds);
+    ATV.remote.on('lost', () => scheduleRemote());
+  }
+  return ATV.remote;
+}
+function scheduleRemote() {
+  clearTimeout(ATV.remoteTimer);
+  ATV.remoteTimer = setTimeout(() => {
+    if (!atvConfig()) return;
+    atvRemote().connect().then(() => { ATV.remoteBackoff = 5000; })
+      .catch(() => { ATV.remoteBackoff = Math.min(ATV.remoteBackoff * 2, 300000); scheduleRemote(); });
+  }, ATV.remoteBackoff);
+}
+function startAirPlay() {
+  clearTimeout(ATV.airTimer);
+  if (ATV.air) { const old = ATV.air; ATV.air = null; old.removeAllListeners('lost'); old.close(); }   // replaced, not lost
+  const a = atvConfig();
+  if (!a) return;
+  const s = new airplay.Session(a.device.host, a.creds);
+  s.on('update', (np) => { ATV.np = np; });
+  s.on('lost', () => {
+    if (ATV.air === s) { ATV.air = null; ATV.np = null; }
+    ATV.airTimer = setTimeout(startAirPlay, ATV.airBackoff);
+    ATV.airBackoff = Math.min(ATV.airBackoff * 2, 300000);
+  });
+  s.connect().then(() => { ATV.air = s; ATV.airBackoff = 5000; ATV.np = s.nowPlaying(); log('apple tv: now playing connected'); })
+    .catch((e) => { log('apple tv: now playing:', e.message); s.close(); });
+}
+function startAppleTv() {
+  if (!atvConfig()) return;
+  atvRemote().connect().then(() => log('apple tv: remote connected')).catch((e) => { log('apple tv: remote:', e.message); scheduleRemote(); });
+  startAirPlay();
+}
+
+// Runs f(remote), recovering the way a press does: a new address (DHCP), or keys refused (pair again,
+// reading the code off the screen).
+async function withAtv(f) {
+  try { return await f(atvRemote()); }
   catch (e) {
-    // Its address may have changed (DHCP): look again, by name, and retry once.
+    const a = atvConfig();
     const found = (await appletv.discover(3000)).find((d) => d.name === a.device.name);
     if (found && found.host !== a.device.host) {
       a.device = found; fs.writeFileSync(ATV_FILE, JSON.stringify(a), { mode: 0o600 });
-      try { await appletv.hid(a.device, a.creds, button, 0, times); log('apple tv:', button, '(new address)'); return; } catch (e2) { e = e2; }
+      log('apple tv: new address', found.host);
+      startAirPlay();
+      return f(atvRemote());
     }
-    // Keys refused (the Apple TV was reset or forgot this TV): pair again, reading the code off the screen.
     if (/refused|signature|pairing data|different Apple TV/i.test(e.message)) {
       log('apple tv: keys refused (' + e.message + '); pairing again');
       await autoRepair(found || a.device);
-      return atvPress(button, times);
+      startAirPlay();
+      return f(atvRemote());
     }
+    if (/closed|timed out|no answer|ECONN|EHOST/.test(e.message)) return f(atvRemote());   // once more, fresh
     throw e;
   }
-  log('apple tv:', button + (times > 1 ? ' x' + times : ''));
+}
+async function atvPress(button, times, hold) {
+  times = Math.max(1, Math.min(3, times || 1));
+  await withAtv((r) => r.button(button, { times, hold }));
+  log('apple tv:', button + (times > 1 ? ' x' + times : '') + (hold ? ' held' : ''));
+}
+
+async function atvApps() {
+  if (ATV.apps && Date.now() - ATV.appsAt < 600000) return ATV.apps;
+  ATV.apps = await withAtv((r) => r.apps()); ATV.appsAt = Date.now();
+  return ATV.apps;
+}
+const norm = (t) => String(t || '').toLowerCase().replace(/\+/g, 'plus').replace(/[^a-z0-9]/g, '');
+function bestMatch(list, name, key) {
+  const n = norm(name);
+  if (!n) return null;
+  return list.find((x) => norm(x[key]) === n) || list.find((x) => norm(x[key]).startsWith(n)) ||
+         list.find((x) => norm(x[key]).includes(n)) || list.find((x) => n.includes(norm(x[key])) && norm(x[key]).length > 2) || null;
+}
+// For anything that changes what the Apple TV shows: wake it, and put it on screen.
+async function atvToFront() {
+  const r = atvRemote();
+  if (r.state.power === 'asleep' || r.state.power === 'screensaver') await withAtv((x) => x.button('wake')).catch(() => {});
+  if (frontApp !== 'com.webos.app.hdmi1') await luna('luna://com.webos.applicationManager/launch', { id: 'com.webos.app.hdmi1' });
+}
+function nowPlaying() {
+  if (ATV.air && ATV.air.connected) return ATV.np = ATV.air.nowPlaying();
+  return ATV.np;
+}
+const clock = (t) => { t = Math.round(t || 0); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, sec = t % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0'); };
+
+// Grok's apple_tv tool.
+async function appleTv(a) {
+  const act = a.action;
+  const r = atvRemote();
+  const mrp = () => { if (!ATV.air || !ATV.air.connected) throw new Error('not connected for playback yet'); return ATV.air; };
+  // Playback: the app's own media commands (AirPlay/MRP) first, Companion's otherwise.
+  const play = async (name, fallback) => { try { await mrp().command(name); } catch (e) { if (!fallback) throw e; await withAtv(fallback); } };
+  switch (act) {
+    case 'status': {
+      const power = await withAtv((x) => x.attention()).catch(() => r.state.power);
+      const volume = await withAtv((x) => x.getVolume()).catch(() => undefined);
+      return { name: (atvConfig() || {}).device.name, power, on_screen: frontApp === 'com.webos.app.hdmi1',
+               text_field_open: !!r.state.keyboard, text_field: r.state.text || undefined, volume, now_playing: nowPlaying() || 'unknown' };
+    }
+    case 'now_playing': {
+      const np = nowPlaying();
+      if (!np) return { error: 'what\u2019s playing isn\u2019t available right now' };
+      const out = Object.assign({}, np);
+      if (np.position !== undefined) out.position_text = clock(np.position);
+      if (np.duration) out.duration_text = clock(np.duration);
+      if (np.remaining !== undefined) out.remaining_text = clock(np.remaining);
+      if (a.show && np.title) out.card = true;
+      return out;
+    }
+    case 'press': {
+      const b = String(a.button || '').toLowerCase().replace(/[^a-z]/g, '');
+      const MAP = { back: 'menu', ok: 'select', enter: 'select', playpause: 'playpause', tv: 'home', controlcenter: 'home' };
+      const button = MAP[b] || b;
+      if (!appletv.HID[button]) throw new Error('no such button: ' + a.button);
+      if (b === 'controlcenter') { await atvPress('home', 1, 1200); return { ok: true }; }
+      await atvToFront();
+      await atvPress(button, a.times || 1, a.hold ? 1000 : 0);
+      return { ok: true };
+    }
+    case 'wake': await atvPress('wake'); await atvToFront(); return { ok: true };
+    case 'sleep': await atvPress('sleep'); return { ok: true };
+    case 'apps': return { apps: (await atvApps()).map((x) => x.name) };
+    case 'open_app': {
+      const app = bestMatch(await atvApps(), a.name, 'name');
+      if (!app) return { error: 'no app called ' + a.name + ' on the Apple TV', apps: (await atvApps()).map((x) => x.name) };
+      await atvToFront();
+      await withAtv((x) => x.launch(app.id));
+      return { ok: true, opened: app.name };
+    }
+    case 'open_url': {
+      if (!a.url) throw new Error('url needed');
+      await atvToFront();
+      await withAtv((x) => x.launch(a.url));
+      return { ok: true };
+    }
+    case 'play': await play('play', (x) => x.mcc('play')); return { ok: true };
+    case 'pause': await play('pause', (x) => x.mcc('pause')); return { ok: true };
+    case 'play_pause': await atvPress('playpause'); return { ok: true };
+    case 'stop': await play('stop'); return { ok: true };
+    case 'next': await play('next', (x) => x.mcc('next')); return { ok: true };
+    case 'previous': await play('previous', (x) => x.mcc('previous')); return { ok: true };
+    case 'skip': {
+      const sec = Number(a.seconds) || 10;
+      await withAtv((x) => x.skip(sec)).catch(async () => mrp().command(sec > 0 ? 'skipForward' : 'skipBackward', { skipInterval: Math.abs(sec) }));
+      return { ok: true, skipped: sec };
+    }
+    case 'seek': {
+      if (typeof a.seconds !== 'number') throw new Error('seconds (the position) needed');
+      await mrp().command('seek', { playbackPosition: a.seconds });
+      return { ok: true, position: clock(a.seconds) };
+    }
+    case 'volume': {
+      if (typeof a.level !== 'number') return { volume: await withAtv((x) => x.getVolume()) };
+      await withAtv((x) => x.setVolume(a.level));
+      return { ok: true, volume: a.level };
+    }
+    case 'read_text': {
+      const t = await withAtv((x) => x.text('get'));
+      return t === null ? { text_field_open: false } : { text_field_open: true, text: t };
+    }
+    case 'type_text': case 'append_text': case 'clear_text': {
+      await atvToFront();
+      const mode = act === 'type_text' ? 'set' : act === 'append_text' ? 'append' : 'clear';
+      const t = await withAtv((x) => x.text(mode, a.text || ''));
+      if (t === null) return { error: 'no text field is open on the Apple TV (open a search box first)' };
+      return { ok: true, text: t };
+    }
+    case 'swipe': {
+      const D = { left: [800, 500, 200, 500], right: [200, 500, 800, 500], up: [500, 800, 500, 200], down: [500, 200, 500, 800] };
+      const d = D[String(a.direction || '').toLowerCase()];
+      if (!d) throw new Error('direction: left, right, up or down');
+      await atvToFront();
+      await withAtv((x) => x.swipe(d[0], d[1], d[2], d[3], 250));
+      return { ok: true };
+    }
+    case 'profiles': return { profiles: (await withAtv((x) => x.accounts())).map((x) => x.name) };
+    case 'switch_profile': {
+      const list = await withAtv((x) => x.accounts());
+      const p = bestMatch(list, a.name, 'name');
+      if (!p) return { error: 'no profile called ' + a.name, profiles: list.map((x) => x.name) };
+      await withAtv((x) => x.switchAccount(p.id));
+      return { ok: true, switched_to: p.name };
+    }
+    case 'captions': {
+      const cur = await withAtv((x) => x.captions(typeof a.on === 'boolean' ? a.on : undefined));
+      return { ok: true, captions: cur };
+    }
+  }
+  throw new Error('unknown apple_tv action ' + act);
 }
 
 async function toast(message) {
@@ -937,10 +1124,39 @@ http.createServer(async (req, res) => {
           if (!atvPairing) throw new Error('start pairing first');
           const creds = await atvPairing.p.finish(q.get('pin'));
           fs.writeFileSync(ATV_FILE, JSON.stringify({ device: atvPairing.dev, creds }), { mode: 0o600 });
+          setTimeout(startAppleTv, 500);
           const name = atvPairing.dev.name; atvPairing = null;
           return json({ paired: name });
         }
-        if (url === '/atv/press') { await atvPress(q.get('button') || 'home', parseInt(q.get('times') || '1', 10)); return json({ ok: true }); }
+        if (url === '/atv/press') { await atvPress(q.get('button') || 'home', parseInt(q.get('times') || '1', 10), parseInt(q.get('hold') || '0', 10)); return json({ ok: true }); }
+        if (url === '/atv/status') {
+          const r = atvConfig() ? atvRemote() : null;
+          return json({ paired: !!r, name: r && r.dev.name, remote: !!(r && r.connected), power: r && r.state.power,
+                        keyboard: !!(r && r.state.keyboard), nowPlayingConnected: !!(ATV.air && ATV.air.connected), nowPlaying: nowPlaying() });
+        }
+        if (url === '/atv/artwork') {
+          const np = nowPlaying();
+          const img = np && np.artworkId && ATV.air ? await ATV.air.artworkFor(np.artworkId).catch(() => null) : null;
+          if (!img) { res.writeHead(404, { 'Access-Control-Allow-Origin': '*' }); return res.end(); }
+          res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'max-age=300', 'Access-Control-Allow-Origin': '*' });
+          return res.end(img);
+        }
+        if (url === '/atv/apps') return json({ apps: await atvApps() });
+        if (url === '/atv/repair') {      // pair again by itself (the code is read off the screen)
+          try {
+            const a = atvConfig();
+            const dev = (await appletv.discover(4000)).find((d) => !a || d.name === a.device.name) || (a && a.device);
+            if (!dev) throw new Error('no Apple TV found on the network');
+            await autoRepair(dev);
+            startAppleTv();
+            return json({ ok: true });
+          } catch (e) { return json({ ok: false, error: e.message }); }
+        }
+        if (url === '/atv/tool') {     // for testing from a shell: query values as numbers and booleans where they look like them
+          const args = {};
+          for (const [k, v] of q.entries()) args[k] = /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v === 'true' ? true : v === 'false' ? false : v;
+          return json(await appleTv(args));
+        }
         if (url === '/atv') { let a = null; try { a = JSON.parse(fs.readFileSync(ATV_FILE, 'utf8')); } catch (e) {} return json(a ? { paired: a.device.name, host: a.device.host } : { paired: false }); }
       } catch (e) { log('atv:', e.message); return json({ error: e.message }); }
     }
@@ -1007,7 +1223,7 @@ http.createServer(async (req, res) => {
     if (!res.headersSent) res.writeHead(500, Object.assign({ 'Content-Type': 'text/plain' }, cors));
     res.end(e.message);
   }
-}).listen(PORT, '127.0.0.1', () => log('grokvoice listening on 127.0.0.1:' + PORT));
+}).listen(PORT, '127.0.0.1', () => { log('grokvoice listening on 127.0.0.1:' + PORT); setTimeout(startAppleTv, 3000); });
 
 followSyslog();
 followFront();

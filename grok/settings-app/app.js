@@ -92,6 +92,18 @@
       { id: 'duck', label: 'Turn the show down', hint: 'What\u2019s playing, while Grok listens and talks', choice: true, value: label(DUCK, st.duck) },
       { id: 'screen', label: 'Let Grok see the screen', hint: 'Only sent to xAI when Grok looks', choice: true, value: label(SCREEN, st.screen) }
     ]);
+    // The Apple TV: how Grok and the Home button reach it.
+    rows.push({ section: 'Apple TV' });
+    if (!atv || !atv.paired) rows.push({ id: 'atvinfo', label: 'Not paired', hint: 'Pair below: the code shows on the Apple TV and is read off the screen', info: true });
+    else {
+      var np = atv.nowPlaying || {};
+      rows.push({ id: 'atvinfo', label: atv.name || 'Apple TV',
+                  hint: (atv.remote ? 'Connected' : 'Reconnecting') + ' \u00b7 ' + ({ awake: 'awake', asleep: 'asleep', screensaver: 'screensaver', idle: 'idle' }[atv.power] || 'status unknown') +
+                        ' \u00b7 what\u2019s playing: ' + (atv.nowPlayingConnected ? 'connected' : 'reconnecting'), info: true });
+      if (np.title) rows.push({ id: 'atvnp', label: np.title, hint: [np.app, np.series || np.artist, np.state].filter(Boolean).join(' \u00b7 '), info: true });
+    }
+    rows.push({ id: 'atvpair', label: atv && atv.paired ? 'Pair again' : 'Pair the Apple TV', hint: 'If Grok or Home stop reaching it',
+                value: atvPairing ? 'Pairing\u2026' : 'Start', action: true });
     return rows;
   }
 
@@ -207,6 +219,12 @@
     if (r.choice) return change(1);
     if (r.id === 'phone') return openPhone();
     if (r.id === 'typekey') return openKey();
+    if (r.id === 'atvpair' && !atvPairing) {
+      atvPairing = true; build(); toast('Pairing: the Apple TV shows a code, Grok reads it\u2026');
+      return api('/atv/repair').then(function (d) { toast(d && d.ok ? 'Apple TV paired' : 'Pairing failed' + (d && d.error ? ': ' + d.error : '')); })
+        .catch(function () { toast('Pairing failed'); })
+        .then(function () { atvPairing = false; loadAtv(); });
+    }
     if (r.id === 'signout') {
       if (Date.now() - signOutArmed < 4000) {
         signOutArmed = 0;
@@ -391,7 +409,11 @@
 
   // ---- start ------------------------------------------------------------------------------
 
+  var atv = null, atvPairing = false;
+  function loadAtv() { return api('/atv/status').then(function (a) { atv = a; build(); }).catch(function () {}); }
+
   function reload() {
+    loadAtv();
     api('/history').then(function (h) { if (Array.isArray(h)) { convs = h; build(); } }).catch(function () {});
     return api('/settings').then(function (s) {
       st = s;

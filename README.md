@@ -206,11 +206,33 @@ How it fits together:
 
 ## Apple TV: Home button and network remote
 
-- `grok/appletv.js`: Apple's Companion protocol (pairing, encrypted session, HID buttons), ported
-  from pyatv to node's own crypto. Pairing keys are in
-  `/var/lib/grokvoice/appletv.json` (root-only).
-- `GET /atv/press?button=home|menu|select|up|down|left|right|playpause…`, `/atv/discover`,
-  `/atv/pair/start?name=…` then `/atv/pair/finish?pin=1234`.
+Two connections, kept open by the helper and reconnecting by themselves (backing off to 5 minutes
+while the Apple TV is away), both on **one pairing** (`/var/lib/grokvoice/appletv.json`, root-only).
+All of it is ported from [pyatv](https://github.com/postlund/pyatv) to node's own crypto:
+
+- **Companion** (`grok/appletv.js`): pairing, the encrypted session, and pyatv's whole Companion
+  API: every remote button (with long and repeated presses), wake/sleep and its status (awake,
+  asleep, screensaver, pushed live), the app list and launching apps or URLs, playback
+  (`_mcc`: play, pause, next, previous, skip by seconds, volume), the touch surface (swipes),
+  user profiles (list, switch), and **typing**: the Apple TV's open text field is read and set
+  through RTI (NSKeyedArchiver archives, `grok/bplist.js`).
+- **What's playing** (`grok/airplay.js`): an AirPlay 2 remote-control session (pair-verify on port
+  7000 with the Companion keys, which the Apple TV accepts; encrypted RTSP SETUP of an event channel
+  and a data stream) carrying MRP protobufs (`grok/protobuf.js`, the fields from pyatv's .proto
+  files). The helper tracks the active app and player: title, show, season and episode, artist and
+  album, state, position and duration, and the artwork. Playback commands also go this way
+  (seek to a position, the app's own skip).
+- **Grok's `apple_tv` tool**: status, now_playing (optionally as a card with the artwork and a
+  progress bar), open_app (by name, fuzzy), apps, open_url, play, pause, play_pause, stop, next,
+  previous, skip, seek, press, type_text / append_text / clear_text / read_text, swipe, volume,
+  profiles, switch_profile, wake, sleep. Anything that changes the Apple TV's screen wakes it and
+  switches the TV to HDMI 1 first.
+- **HTTP** (127.0.0.1:8791): `/atv/status`, `/atv/artwork` (JPEG), `/atv/apps`,
+  `/atv/tool?action=…&…` (the tool, from a shell), `/atv/press?button=…&times=&hold=`,
+  `/atv/repair` (pair again by itself), `/atv/discover`, `/atv/pair/start?name=…` then
+  `/atv/pair/finish?pin=1234`.
+- **The Grok app** has an Apple TV section: connected or not, awake or asleep, what's playing, and
+  *Pair again*.
 - If the Apple TV rejects the keys, the helper pairs again by itself: it switches to HDMI 1, asks
   to pair, reads the code off a screenshot with the vision model and finishes. If it can't read
   the code, it shows a toast asking you to pair from the Grok app.

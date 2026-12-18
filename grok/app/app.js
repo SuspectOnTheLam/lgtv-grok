@@ -30,7 +30,17 @@
     'asked to turn it off). For the weather call get_weather: it puts a weather card on screen, so just give ' +
     'the gist out loud. When something is easier to see than to hear (a list, a schedule, scores, a recipe, ' +
     'a comparison), call show_card to put it on screen and keep the spoken answer brief. Use web_search and ' +
-    'x_search for news, facts and anything recent.';
+    'x_search for news, facts and anything recent. ' +
+    'The Apple TV (HDMI 1) is connected to you directly: use apple_tv for anything on it. now_playing gives the ' +
+    'exact app, title, show, season and episode, position, length and time left: prefer it to look_at_screen ' +
+    'for what is playing on the Apple TV (set show to put it on screen as a card when the user asks what is on). ' +
+    'open_app opens an Apple TV app by name (Netflix, Disney+, CBC Gem and so on); play, pause, skip (seconds, ' +
+    'negative to go back), seek (to a position in seconds), next and previous control playback; type_text ' +
+    'types into a search box that is open on the Apple TV (open the app\'s search first: press buttons, or ' +
+    'look_at_screen to find it); press presses its remote buttons (home, back, select, arrows, play_pause, ' +
+    'pageup, pagedown), times 2 for a double press, hold for a long press; switch_profile changes the user; ' +
+    'wake and sleep turn it on and off. To play something specific: open_app, find the search, type_text, then ' +
+    'select it, checking the screen with look_at_screen as you go. These open the Apple TV on screen by themselves.';
   function fn(name, description, properties) {
     return { type: 'function', name: name, description: description, parameters: { type: 'object', properties: properties || {} } };
   }
@@ -62,6 +72,23 @@
     fn('open_app', 'Open an app on the TV, such as YouTube.', { name: { type: 'string', description: 'The app\'s name.' } }),
     fn('switch_input', 'Switch the TV to an input: Apple TV (HDMI 1), PS5 (HDMI 4), HDMI 3, Sonos (HDMI 2), or Live TV.',
        { name: { type: 'string', description: 'The input, e.g. "Apple TV" or "HDMI 4".' } }),
+    fn('apple_tv', 'The Apple TV on HDMI 1, controlled and read directly: what is playing, its apps, playback, ' +
+       'typing into its search boxes, its buttons, profiles and power.',
+       { action: { type: 'string', enum: ['status', 'now_playing', 'open_app', 'apps', 'open_url', 'play', 'pause',
+           'play_pause', 'stop', 'next', 'previous', 'skip', 'seek', 'press', 'type_text', 'append_text', 'clear_text',
+           'read_text', 'swipe', 'volume', 'profiles', 'switch_profile', 'wake', 'sleep', 'captions'] },
+         name: { type: 'string', description: 'open_app: the app; switch_profile: the person.' },
+         url: { type: 'string', description: 'open_url: a link or app URL to open on the Apple TV.' },
+         button: { type: 'string', enum: ['home', 'back', 'select', 'up', 'down', 'left', 'right', 'play_pause',
+           'pageup', 'pagedown', 'siri', 'screensaver', 'control_center'] },
+         times: { type: 'integer', description: 'press: how many times (2 for a double press).' },
+         hold: { type: 'boolean', description: 'press: a long press.' },
+         seconds: { type: 'number', description: 'skip: seconds to jump (negative goes back); seek: the position to go to.' },
+         text: { type: 'string', description: 'type_text / append_text: what to type.' },
+         direction: { type: 'string', enum: ['left', 'right', 'up', 'down'], description: 'swipe.' },
+         level: { type: 'integer', description: 'volume: 0 to 100 (leave out to read it).' },
+         on: { type: 'boolean', description: 'captions: on or off.' },
+         show: { type: 'boolean', description: 'now_playing: also put it on screen as a card.' } }),
     fn('tv_power', 'Turn the TV off, or just its screen. Only when the user clearly asks.',
        { action: { type: 'string', enum: ['off', 'screen_off'] } }),
     fn('show_card', 'Show a card on the TV screen, above the voice orb: for lists, schedules, scores, recipes, ' +
@@ -253,13 +280,41 @@
    */
   var toolsPending = 0, needAnswer = false;
 
+  // Grok driving the TV: the edge glow fades in with the first step that changes something, stays
+  // through the steps after it (looking at the screen included), and fades out once Grok has been
+  // done for a moment.
+  var AGENT_LINGER_MS = 3500;
+  var agentTimer = null;
+  var READ_ONLY = { status: 1, now_playing: 1, apps: 1, profiles: 1, read_text: 1 };
+  function isControl(name, args) {
+    if (name === 'open_app' || name === 'switch_input') return true;
+    if (name === 'apple_tv') return !READ_ONLY[args.action] && !(args.action === 'volume' && typeof args.level !== 'number');
+    return false;
+  }
+  function agentStep(name, args) {
+    var on = body.classList.contains('agent');
+    if (!on && !isControl(name, args)) return;
+    clearTimeout(agentTimer);
+    body.classList.add('agent');
+  }
+  function agentIdleSoon() {
+    if (!body.classList.contains('agent')) return;
+    clearTimeout(agentTimer);
+    agentTimer = setTimeout(function () {
+      if (toolsPending || state === 'thinking') return agentIdleSoon();
+      body.classList.remove('agent');
+    }, AGENT_LINGER_MS);
+  }
+
   function runTool(name, callId, argText) {
     var args = {};
     try { args = JSON.parse(argText || '{}') || {}; } catch (e) {}
     toolsPending++;
     needAnswer = true;
+    agentStep(name, args);
     clearTimeout(thinkTimer);
-    setState('thinking', name === 'look_at_screen' ? 'Looking' : name === 'get_weather' ? 'Checking the weather' : 'Working');
+    setState('thinking', name === 'look_at_screen' ? 'Looking' : name === 'get_weather' ? 'Checking the weather' :
+             name === 'apple_tv' ? 'Apple TV' : 'Working');
     var done;
     if (name === 'look_at_screen') {
       done = fetch(HELPER + '/screen/describe' + (args.question ? '?q=' + encodeURIComponent(args.question) : ''))
@@ -274,6 +329,7 @@
         .then(function (r) { return r.json(); })
         .then(function (out) {
           if (name === 'get_weather' && !out.error) showWidget(weatherHtml(out), { kind: 'weather', data: out });
+          if (name === 'apple_tv' && out.card) showWidget(nowPlayingHtml(out), { kind: 'card', data: nowPlayingCard(out) });
           return JSON.stringify(out);
         });
     }
@@ -281,6 +337,7 @@
       send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output: String(out) } });
       toolsPending--;
       if (!toolsPending && !responding) answerTools();
+      if (!toolsPending) agentIdleSoon();
     });
   }
 
@@ -339,6 +396,30 @@
     t.at = Date.now();
     fetch(HELPER + '/history', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: history.id, turns: history.turns }) }).catch(function () {});
+  }
+
+  // What's playing on the Apple TV: artwork, title, the show or artist, and how far in.
+  function npSubtitle(n) {
+    if (n.series) return n.series + (n.season ? ' \u00b7 Season ' + n.season : '') + (n.episode ? ', Episode ' + n.episode : '');
+    return [n.artist, n.album].filter(Boolean).join(' \u00b7 ');
+  }
+  function nowPlayingHtml(n) {
+    var pct = n.duration && n.position !== undefined ? Math.min(100, 100 * n.position / n.duration) : null;
+    return '<div class="card nowplaying">' +
+      (n.artworkId ? '<img class="np-art" src="' + HELPER + '/atv/artwork?t=' + Date.now() + '" onerror="this.remove()">' : '') +
+      '<div class="np-text"><div class="np-app">' + esc((n.app || 'Apple TV') + (n.state && n.state !== 'playing' ? ' \u00b7 ' + n.state : '')) + '</div>' +
+      '<div class="w-title">' + esc(n.title || 'Nothing playing') + '</div>' +
+      (npSubtitle(n) ? '<div class="w-sub">' + esc(npSubtitle(n)) + '</div>' : '') +
+      (pct !== null ? '<div class="np-bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
+        '<div class="np-times"><span>' + esc(n.position_text || '') + '</span><span>' +
+        esc(n.remaining_text ? '\u2212' + n.remaining_text : (n.duration_text || '')) + '</span></div>' : '') +
+      '</div></div>';
+  }
+  function nowPlayingCard(n) {       // for the conversation history (drawn as a plain card)
+    var rows = [{ label: 'App', value: n.app }];
+    if (n.duration_text) rows.push({ label: 'Length', value: n.duration_text });
+    if (n.remaining_text) rows.push({ label: 'Time left', value: n.remaining_text });
+    return { title: n.title, subtitle: npSubtitle(n), rows: rows.filter(function (r) { return r.value; }) };
   }
 
   function cardHtml(c) {
@@ -698,6 +779,14 @@
   // ---- lifecycle ----------------------------------------------------------------------------
 
   function close() {
+    if (body.classList.contains('agent')) {       // let the glow fade out first
+      clearTimeout(agentTimer);
+      body.classList.remove('agent');
+      return setTimeout(closeNow, 1000);
+    }
+    closeNow();
+  }
+  function closeNow() {
     stopMic();
     stopPlayback();
     if (ws) try { ws.close(); } catch (e) {}

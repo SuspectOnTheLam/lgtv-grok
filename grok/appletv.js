@@ -17,8 +17,11 @@ const crypto = require('crypto');
 
 // ---- OPACK ------------------------------------------------------------------------------------
 
+// A number OPACK must carry as a float even when whole (pyatv sends float(...) for these).
+class OFloat { constructor(v) { this.v = v; } }
 function opackPack(v) {
   if (v === null || v === undefined) return Buffer.from([0x04]);
+  if (v instanceof OFloat) { const b = Buffer.alloc(9); b[0] = 0x36; b.writeDoubleLE(v.v, 1); return b; }
   if (v === true) return Buffer.from([0x01]);
   if (v === false) return Buffer.from([0x02]);
   if (typeof v === 'number') {
@@ -221,7 +224,7 @@ class Conn {
       this.sock = net.connect(this.port, this.host, resolve);
       this.sock.setTimeout(timeout, () => { this.sock.destroy(new Error('timed out')); });
       this.sock.on('error', (e) => { reject(e); this.fail(e); });
-      this.sock.on('close', () => this.fail(new Error('connection closed')));
+      this.sock.on('close', () => { this.fail(new Error('connection closed')); if (this.onClose) this.onClose(); });
       this.sock.on('data', (d) => this.onData(d));
     });
   }
@@ -247,6 +250,7 @@ class Conn {
         const msg = opackUnpack(payload);
         const i = this.waiters.findIndex((w) => w.match(header[0], msg));
         if (i >= 0) this.waiters.splice(i, 1)[0].resolve(msg);
+        else if (msg && msg._t === 1 && this.onEvent) this.onEvent(msg._i, msg._c || {});
       } catch (e) { /* an event or a frame we don't follow */ }
     }
   }
@@ -268,6 +272,7 @@ class Conn {
     if (tlv[TLV.Error]) throw new Error('the Apple TV refused (error ' + tlv[TLV.Error][0] + ')');
     return tlv;
   }
+  event(id, content) { this.send(FRAME.E_OPACK, opackPack({ _i: id, _t: 1, _c: content, _x: this.xid++ })); }
   async request(id, content) {
     const x = this.xid++;
     const p = this.wait((t, m) => m && m._x === x && m._t === 3);
@@ -311,9 +316,10 @@ async function pairStart(dev) {
 
 // ---- verifying, and commands ------------------------------------------------------------------
 
-async function session(dev, creds) {
+async function session(dev, creds, keepOpen) {
   const c = new Conn(dev.host, dev.port);
   await c.connect();
+  if (keepOpen) c.sock.setTimeout(0);
   const eph = x25519();
   const m2 = await c.auth(FRAME.PV_Start, { _pd: tlvWrite([[TLV.SeqNo, Buffer.from([1])], [TLV.PublicKey, eph.pub]]), _auTy: 4 });
   const atvEph = m2[TLV.PublicKey];
@@ -331,13 +337,20 @@ async function session(dev, creds) {
     if (!/no pairing data/.test(e.message)) throw e;   // an empty answer is fine here
   });
   c.keys = { out: hkdf('', 'ClientEncrypt-main', shared), in: hkdf('', 'ServerEncrypt-main', shared) };
+  if (keepOpen) {
+    // Who we are, as pyatv introduces itself; the Apple TV wants it before app and account requests.
+    await c.request('_systemInfo', { _bf: 0, _cf: 512, _clFl: 128, _i: 'cafecafecafe', _idsID: Buffer.from(creds.clientId, 'hex'),
+      _pubID: 'FF:70:79:61:74:76', _sf: 256, _sv: '170.18', model: 'iPhone10,6', name: 'LG TV' });
+  }
   const sid = crypto.randomInt(1, 0xffffffff);
-  await c.request('_sessionStart', { _srvT: 'com.apple.tvremoteservices', _sid: sid });
+  const r = await c.request('_sessionStart', { _srvT: 'com.apple.tvremoteservices', _sid: sid });
+  c.sid = ((BigInt((r._c && r._c._sid) || 0)) << 32n) | BigInt(sid);
   return c;
 }
 
 const HID = { up: 1, down: 2, left: 3, right: 4, menu: 5, select: 6, home: 7, volumeup: 8, volumedown: 9,
-              siri: 10, screensaver: 11, sleep: 12, wake: 13, playpause: 14 };
+              siri: 10, screensaver: 11, sleep: 12, wake: 13, playpause: 14, channelup: 15, channeldown: 16,
+              guide: 17, pageup: 18, pagedown: 19 };
 
 // times > 1: pressed again quickly in the same session (Home twice is the Apple TV's app switcher).
 async function hid(dev, creds, button, holdMs, times) {
@@ -352,6 +365,164 @@ async function hid(dev, creds, button, holdMs, times) {
       await c.request('_hidC', { _hBtS: 2, _hidC: code });
     }
   } finally { c.close(); }
+}
+
+
+// ---- a kept-open connection, with everything Companion can do (pyatv's companion/api.py) ---------
+
+const bplist = require('./bplist');
+const MCC = { play: 1, pause: 2, next: 3, previous: 4, getVolume: 5, setVolume: 6, skipBy: 7, ffBegin: 8, ffEnd: 9,
+              rewBegin: 10, rewEnd: 11, getCaptions: 12, setCaptions: 13 };
+const ATTENTION = { 1: 'asleep', 2: 'screensaver', 3: 'awake', 4: 'idle' };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The text field the Apple TV has open (RTI): its session id and text, read from an NSKeyedArchiver
+// archive by following UID references (pyatv's keyed_archiver.read_archive_properties).
+function archiveGet(archive, path) {
+  const data = bplist.decode(archive), objs = data.$objects;
+  let el = data.$top;
+  for (const k of path) {
+    if (el === undefined || el === null) return null;
+    el = el[k];
+    if (el instanceof bplist.UID) el = objs[el.UID];
+  }
+  return el === undefined ? null : el;
+}
+function rtiArchive(objects) {
+  return bplist.encode({ $version: 100000, $archiver: 'RTIKeyedArchiver', $top: { textOperations: new bplist.UID(1) }, $objects: objects });
+}
+const cls = (name) => ({ $classname: name, $classes: [name, 'NSObject'] });
+function rtiClear(uuid) {     // pyatv's get_rti_clear_text_payload, same object order
+  return rtiArchive(['$null', { $class: new bplist.UID(7), targetSessionUUID: new bplist.UID(5), keyboardOutput: new bplist.UID(2), textToAssert: new bplist.UID(4) },
+    { $class: new bplist.UID(3) }, cls('TIKeyboardOutput'), '', { 'NS.uuidbytes': uuid, $class: new bplist.UID(6) }, cls('NSUUID'), cls('RTITextOperations')]);
+}
+function rtiInsert(uuid, text) {     // pyatv's get_rti_input_text_payload
+  return rtiArchive(['$null', { keyboardOutput: new bplist.UID(2), $class: new bplist.UID(7), targetSessionUUID: new bplist.UID(5) },
+    { insertionText: new bplist.UID(3), $class: new bplist.UID(4) }, text, cls('TIKeyboardOutput'),
+    { 'NS.uuidbytes': uuid, $class: new bplist.UID(6) }, cls('NSUUID'), cls('RTITextOperations')]);
+}
+
+class Remote extends require('events') {
+  constructor(dev, creds) { super(); this.dev = dev; this.creds = creds; this.c = null; this.connecting = null;
+    this.state = { power: 'unknown', keyboard: false, text: null }; }
+  get connected() { return !!this.c; }
+  async connect() {
+    if (this.c) return this.c;
+    if (this.connecting) return this.connecting;
+    this.connecting = (async () => {
+      const c = await session(this.dev, this.creds, true);
+      c.onEvent = (id, content) => this.onEvent(id, content);
+      c.onClose = () => { if (this.c === c) { this.c = null; this.emit('lost'); } };
+      // As pyatv does on connect: touch, the TV remote session (needed for attention state), text input, events.
+      await c.request('_touchStart', { _height: new OFloat(1000), _tFl: 0, _width: new OFloat(1000) }).catch(() => {});
+      this.touchBase = process.hrtime.bigint();
+      await c.request('TVRCSessionStart', { ProtocolVersionKey: '1.2' }).catch(() => {});
+      for (const ev of ['_iMC', 'SystemStatus', 'TVSystemStatus']) c.event('_interest', { _regEvents: [ev] });
+      this.c = c;
+      this.textStart().catch(() => {});
+      this.attention().catch(() => {});
+      return c;
+    })();
+    try { return await this.connecting; } finally { this.connecting = null; }
+  }
+  close() { if (this.c) { const c = this.c; this.c = null; c.close(); } }
+  async req(id, content) {
+    const c = await this.connect();
+    try { return await c.request(id, content); }
+    catch (e) { if (/closed|timed out|no answer|EPIPE|ECONNRESET/.test(e.message)) this.close(); throw e; }
+  }
+  onEvent(id, c) {
+    if (id === 'SystemStatus' || id === 'TVSystemStatus') { this.state.power = ATTENTION[c.state] || 'unknown'; this.emit('update', this.state); }
+    else if (id === '_tiStarted') { this.state.keyboard = true; this.readText(c); this.emit('update', this.state); }
+    else if (id === '_tiStopped') { this.state.keyboard = false; this.state.text = null; this.emit('update', this.state); }
+    else if (id === '_iMC') { this.state.media = c; this.emit('update', this.state); }
+  }
+
+  // Buttons. hold: ms held down; times: pressed again quickly (Home twice is the app switcher).
+  async button(name, opts) {
+    opts = opts || {};
+    const code = HID[name];
+    if (!code) throw new Error('unknown button ' + name);
+    for (let i = 0; i < (opts.times || 1); i++) {
+      if (i) await sleep(90);
+      await this.req('_hidC', { _hBtS: 1, _hidC: code });
+      if (opts.hold) await sleep(opts.hold);
+      await this.req('_hidC', { _hBtS: 2, _hidC: code });
+    }
+  }
+  async attention() {
+    const r = await this.req('FetchAttentionState', {});
+    this.state.power = ATTENTION[r._c && r._c.state] || 'unknown';
+    return this.state.power;
+  }
+  async apps() {
+    const r = await this.req('FetchLaunchableApplicationsEvent', {});
+    return Object.entries(r._c || {}).map(([id, name]) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  async launch(idOrUrl) {
+    const isUrl = /^[a-z][a-z0-9+.-]*:/i.test(idOrUrl);
+    await this.req('_launchApp', isUrl ? { _urlS: idOrUrl } : { _bundleID: idOrUrl });
+  }
+  async accounts() {
+    const r = await this.req('FetchUserAccountsEvent', {});
+    return Object.entries(r._c || {}).map(([id, name]) => ({ id, name }));
+  }
+  async switchAccount(id) { await this.req('SwitchUserAccountEvent', { SwitchAccountID: id }); }
+  async mcc(cmd, args) { const r = await this.req('_mcc', Object.assign({ _mcc: MCC[cmd] }, args || {})); return r._c || {}; }
+  async getVolume() { const r = await this.mcc('getVolume'); return r._vol !== undefined ? Math.round(r._vol * 100) : null; }
+  async setVolume(pct) { await this.mcc('setVolume', { _vol: new OFloat(Math.max(0, Math.min(100, pct)) / 100) }); }
+  async skip(seconds) { await this.mcc('skipBy', { _skpS: new OFloat(seconds) }); }
+  // Captions: the Apple TV's answer to getCaptions names its own setting keys; set them back the same way.
+  async captions(on) {
+    const cur = await this.mcc('getCaptions');
+    if (on === undefined) return cur;
+    const key = Object.keys(cur).find((k) => k !== '_mcc' && typeof cur[k] === 'boolean') || '_cpE';
+    await this.mcc('setCaptions', { [key]: !!on });
+    return Object.assign({}, cur, { [key]: !!on });
+  }
+
+  // Touch surface: 0..1000 on each axis.
+  touch(x, y, phase) {
+    const clamp = (v) => Math.max(0, Math.min(1000, Math.round(v)));
+    this.c.event('_hidT', { _ns: Number(process.hrtime.bigint() - (this.touchBase || 0n)), _tFg: 1, _cx: clamp(x), _tPh: phase, _cy: clamp(y) });
+  }
+  async swipe(x1, y1, x2, y2, ms) {
+    await this.connect();
+    ms = ms || 300;
+    const steps = Math.max(2, Math.round(ms / 16));
+    this.touch(x1, y1, 1);
+    for (let i = 1; i <= steps; i++) { await sleep(16); this.touch(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, 3); }
+    this.touch(x2, y2, 4);
+  }
+
+  // Text input: what's in the Apple TV's text field, and typing into it.
+  readText(c) {
+    try {
+      if (!c || !c._tiD) { this.state.text = null; return null; }
+      this.tiUUID = archiveGet(c._tiD, ['sessionUUID']);
+      const t = archiveGet(c._tiD, ['documentState', 'docSt', 'contextBeforeInput']);
+      this.state.text = typeof t === 'string' ? t : '';
+      return this.state.text;
+    } catch (e) { return null; }
+  }
+  async textStart() {
+    await this.req('_tiStop', {}).catch(() => {});
+    const r = await this.req('_tiStart', {});
+    const c = r._c || {};
+    this.state.keyboard = !!c._tiD;
+    this.readText(c);
+    return c;
+  }
+  // mode: 'get' | 'set' | 'append' | 'clear'. Returns the text after, or null with no text field open.
+  async text(mode, value) {
+    const c = await this.textStart();
+    if (!c._tiD || !this.tiUUID) return null;
+    let cur = this.state.text || '';
+    if (mode === 'set' || mode === 'clear') { this.c.event('_tiC', { _tiV: 1, _tiD: rtiClear(this.tiUUID) }); cur = ''; }
+    if ((mode === 'set' || mode === 'append') && value) { this.c.event('_tiC', { _tiV: 1, _tiD: rtiInsert(this.tiUUID, value) }); cur += value; }
+    this.state.text = cur;
+    return cur;
+  }
 }
 
 // ---- finding Apple TVs (mDNS, _companion-link._tcp) -------------------------------------------
@@ -400,4 +571,5 @@ function discover(timeout = 3000) {
   });
 }
 
-module.exports = { discover, pairStart, hid, HID, _opackPack: opackPack, _opackUnpack: opackUnpack, _srpClient: srpClient };
+module.exports = { discover, pairStart, hid, HID, Remote, _opackPack: opackPack, _opackUnpack: opackUnpack, _srpClient: srpClient,
+  _hap: { TLV, tlvWrite, tlvRead, hkdf, seal, open, nonce12, x25519, x25519Shared, edSign, edVerify, edPriv, edPubRaw, srpClient, opackPack } };
